@@ -30,13 +30,13 @@ class MacroRegistry:
     def _map_alias(task_type: str) -> str:
         # Map high-level types to executor skill names if they match directly
         aliases = {
-            "navigate": "navigate_area", # or navigate_to? Executor has navigate_area
+            # "navigate": "navigate_area", # or navigate_to? Executor has navigate_area
             "pick": "pick", # Executor has _skill_pick (which might be a macro itself or atomic?)
             # Executor has _skill_pick which seems to be a wrapper or atomic.
             # But user wants explicit macro expansion for 'fetch_place' etc.
-            "place": "place",
-            "observe": "search_area",
-            "wait": "wait", # Executor doesn't seem to have _skill_wait in grep results?
+            # "place": "place",
+            # "observe": "search_area",
+            # "wait": "wait", # Executor doesn't seem to have _skill_wait in grep results?
             # Wait, grep showed _skill_recover, _skill_handover...
             # Let's assume 'wait' might need to be implemented or mapped to something else.
             # Actually, grep didn't show _skill_wait. I should check if it exists or use time.sleep in a wrapper.

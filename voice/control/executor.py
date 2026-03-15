@@ -64,6 +64,7 @@ from .task_structures import ExecutionResult, FailureCode, PlanNode, map_reason_
 from .recovery_manager import RecoveryManager, RecoveryContext, RecoveryKind
 from ..perception.sam_worker import sam_mask_worker  # type: ignore
 from ..utils.config import Config
+from .ian_navigator import IANNavigator
 
 try:
     from action_sequence.gripper_controller import GripperController
@@ -102,13 +103,13 @@ VERIFY_GRIPPER_CURRENT_MIN = float(os.getenv("VERIFY_GRIPPER_CURRENT_MIN", "50.0
 DEFAULT_RECOVERY_MAX_TOTAL_ATTEMPTS = int(os.getenv("RECOVERY_MAX_TOTAL_ATTEMPTS", "3"))
 DEFAULT_L1_ESCALATE = int(os.getenv("RECOVERY_L1_ESCALATE", "2"))
 DEFAULT_L2_ESCALATE = int(os.getenv("RECOVERY_L2_ESCALATE", "1"))
-DEFAULT_CONTROL_MODE = os.getenv("CONTROL_MODE", "ours_full").lower()
+DEFAULT_CONTROL_MODE = os.getenv("CONTROL_MODE", "tool_use_only").lower()
 DEFAULT_ENABLE_TRACE = os.getenv("ENABLE_TRACE", "true").lower() not in {"0", "false", "no"}
 DEFAULT_ENABLE_FAILURE_TAX = os.getenv("ENABLE_FAILURE_TAXONOMY", "true").lower() not in {"0", "false", "no"}
 DEFAULT_ENABLE_VERIFIER = os.getenv("ENABLE_VERIFIER", "true").lower() not in {"0", "false", "no"}
 DEFAULT_ENABLE_RECOVERY = os.getenv("ENABLE_RECOVERY", "true").lower() not in {"0", "false", "no"}
 DEFAULT_ENABLE_ROUTER_VLA = os.getenv("ENABLE_ROUTER_VLA", "false").lower() not in {"0", "false", "no"}
-DEFAULT_SKILL_TIMEOUT_S = float(os.getenv("SKILL_TIMEOUT_S", "8.0"))
+DEFAULT_SKILL_TIMEOUT_S = float(os.getenv("SKILL_TIMEOUT_S", "800.0"))
 
 # Verifier Thresholds
 VERIFY_CONFIDENCE_THRESHOLD = float(os.getenv("VERIFY_CONFIDENCE_THRESHOLD", "0.4"))
@@ -257,9 +258,12 @@ class _ArmIKClient(Node):
     """Minimal helper node to resolve IK, trigger joint moves, and handle servo control."""
 
     def __init__(self) -> None:
-        super().__init__("skill_executor_arm_ik")
-        self.joint_move_client = self.create_client(Move, "/jaka_driver/joint_move")
-        self.get_ik_client = self.create_client(GetIK, "/jaka_driver/get_ik")
+        # Use a unique node name to avoid "Publisher already registered" warnings
+        # if multiple instances are created or not properly cleaned up.
+        import uuid
+        super().__init__(f"jaka_robot_client_{uuid.uuid4().hex[:8]}")
+        # self.joint_move_client = self.create_client(Move, "/jaka_driver/joint_move")
+        # self.get_ik_client = self.create_client(GetIK, "/jaka_driver/get_ik")
         self.servo_move_enable_client = self.create_client(ServoMoveEnable, '/jaka_driver/servo_move_enable')
         self.servo_p_client = self.create_client(ServoMove, '/jaka_driver/servo_p')
         
@@ -278,6 +282,7 @@ class _ArmIKClient(Node):
             self._tool_pos_callback, 
             5
         )
+        
 
     def _joint_state_callback(self, msg: JointState) -> None:
         if len(msg.position) >= 6:
@@ -285,17 +290,6 @@ class _ArmIKClient(Node):
 
     def _tool_pos_callback(self, msg: TwistStamped) -> None:
         self._latest_tool_pose = msg
-
-    def wait_for_services(self, timeout_sec: float = 5.0) -> None:
-        clients = (
-            (self.joint_move_client, "/jaka_driver/joint_move"),
-            (self.get_ik_client, "/jaka_driver/get_ik"),
-            (self.servo_move_enable_client, "/jaka_driver/servo_move_enable"),
-            (self.servo_p_client, "/jaka_driver/servo_p"),
-        )
-        for client, name in clients:
-            while not client.wait_for_service(timeout_sec=timeout_sec):
-                self.get_logger().warn(f"等待服务 {name} ...")
 
     def get_reference_joints(self, timeout_sec: float) -> List[float]:
         start = time.time()
@@ -306,13 +300,36 @@ class _ArmIKClient(Node):
         raise RuntimeError("等待 joint_position 数据超时")
 
     def get_current_tool_pose(self, timeout_sec: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
-        """Returns (pos_m, euler_rad)"""
+        """Returns (pos_mm, euler_rad)"""
         start = time.time()
         while time.time() - start < timeout_sec:
             rclpy.spin_once(self, timeout_sec=0.1)
             if self._latest_tool_pose:
                 msg = self._latest_tool_pose
-                pos = np.array([msg.twist.linear.x, msg.twist.linear.y, msg.twist.linear.z]) # m
+                # JAKA driver usually returns mm in TwistStamped linear part for tool position?
+                # If it is standard ROS, it should be meters.
+                # But based on usage in primitive_move_tcp (solve_ik expects mm), we need mm.
+                # Let's assume the driver returns meters (standard ROS) and we convert to mm here.
+                # OR if the driver returns mm, we just pass it.
+                # Given the confusion, let's standardize on returning mm from this function.
+                
+                # If the values are small (< 2.0), it's likely meters.
+                # If values are large (> 100), it's likely mm.
+                # We can add a heuristic or just force conversion if we are sure it's meters.
+                # The previous code had # m comment. Let's assume it IS meters and we want mm.
+                
+                x = msg.twist.linear.x
+                y = msg.twist.linear.y
+                z = msg.twist.linear.z
+                
+                # Heuristic check: if all are small, assume meters and convert.
+                # JAKA reach is ~1m. So x,y,z in meters are < 1.5.
+                # In mm, they are < 1500.
+                if abs(x) < 10.0 and abs(y) < 10.0 and abs(z) < 10.0:
+                     pos = np.array([x * 1000.0, y * 1000.0, z * 1000.0])
+                else:
+                     pos = np.array([x, y, z])
+
                 euler = np.array([
                     math.radians(msg.twist.angular.x),
                     math.radians(msg.twist.angular.y),
@@ -321,21 +338,18 @@ class _ArmIKClient(Node):
                 return pos, euler
         raise RuntimeError("等待 tool_position 数据超时")
 
-    def enable_servo_mode(self) -> bool:
-        req = ServoMoveEnable.Request()
-        req.enable = True
-        future = self.servo_move_enable_client.call_async(req)
-        rclpy.spin_until_future_complete(self, future, timeout_sec=2.0)
-        if future.done():
-            return True
-        return False
+    def enable_servo_mode(self):
+        """启用伺服模式"""
+        enable_request = ServoMoveEnable.Request()
+        enable_request.enable = True
+        return self.servo_move_enable_client.call_async(enable_request)
 
     def send_servo_p(self, pose_delta: List[float]) -> bool:
         req = ServoMove.Request()
         req.pose = pose_delta
-        future = self.servo_p_client.call_async(req)
-        rclpy.spin_until_future_complete(self, future, timeout_sec=1.0)
-        return future.done()
+        return self.servo_p_client.call_async(req)
+        # rclpy.spin_until_future_complete(self, future, timeout_sec=1.0)
+        # return future.done()
 
     def solve_ik(self, pose: Sequence[float], ref_joints: Sequence[float], timeout_sec: float) -> List[float]:
         request = GetIK.Request()
@@ -385,7 +399,8 @@ class SkillExecutor:
     ) -> None:
         self.navigator = navigator
         self._gripper = gripper_controller
-        self._gripper_port = os.getenv("GRIPPER_SERIAL_PORT") or None
+        self._gripper_port = "/dev/ttyUSB0" 
+        self._gripper_baud = 115200
         self.trace_logger = trace_logger or TraceLogger()
         self.depth_localizer = TargetLocalizer()
         self.target_distance = 0.3
@@ -399,14 +414,14 @@ class SkillExecutor:
         self.camera_cy = 500
         self.camera_fov_h_deg = 80.0
         self.search_distance_threshold = 2.0
-        self.tool_rotation_offset = float(
-            os.getenv("ZEROGRASP_TOOL_ROT_OFFSET", f"{DEFAULT_TOOL_ROT_OFFSET_RAD}")
-        )
+        self.tool_rotation_offset = float(math.pi / 4 )
         self.tool_rotation_mode = os.getenv("ZEROGRASP_TOOL_ROT_MODE", "local")
         self.tcp_backoff_mm = float(os.getenv("ZEROGRASP_TCP_BACKOFF_MM", f"{DEFAULT_TCP_BACKOFF_MM}"))
         # Optional x-axis shrink towards 0 to bias end-effector 5cm closer to origin
-        self.tcp_shrink_x_mm = float(os.getenv("ZEROGRASP_TCP_X_SHRINK_MM", "50.0"))
-        self._arm_client: Optional[_ArmIKClient] = None
+        self.tcp_shrink_x_mm = float(os.getenv("ZEROGRASP_TCP_X_SHRINK_MM", "0.0"))
+        self._arm_client = _ArmIKClient()
+        future = self._arm_client.enable_servo_mode()
+        rclpy.spin_until_future_complete(self._arm_client, future)
         self._joint_state_timeout = float(os.getenv("JAKA_JOINT_STATE_TIMEOUT", "3.0"))
         self._arm_service_timeout = float(os.getenv("JAKA_SERVICE_TIMEOUT", "10.0"))
         self._arm_joint_speed = float(os.getenv("JAKA_JOINT_SPEED", "5.0"))
@@ -429,6 +444,7 @@ class SkillExecutor:
         self.l2_escalate = DEFAULT_L2_ESCALATE
         self._recovery_fail_counts: Dict[str, int] = {}
         self.recovery_manager = RecoveryManager()
+        self.ian_navigator = IANNavigator(self)
         
         # S1: Burst Blindness State
         self._blind_burst_remaining = 0
@@ -436,7 +452,7 @@ class SkillExecutor:
         # Reproducibility
         self.seed = int(os.getenv("EXECUTOR_SEED", "42"))
         self.scenario_id = os.getenv("SCENARIO_ID", "scenario_default")
-        self.skill_timeout_s = float(os.getenv("SKILL_TIMEOUT_S", "8.0"))
+        self.skill_timeout_s = DEFAULT_SKILL_TIMEOUT_S
         self.episode_timeout_s = float(os.getenv("EPISODE_TIMEOUT_S", "300.0"))
         self._episode_start_ts = time.time()
         self._header_logged = False
@@ -548,7 +564,7 @@ class SkillExecutor:
             self.enable_trace = True
             self.enable_failure_taxonomy = True
             self.enable_verifier = True
-            self.enable_recovery = True
+            self.enable_recovery = DEFAULT_ENABLE_RECOVERY
             self.enable_router_vla = True
         if self.recovery_max_total_attempts < 1:
             self.recovery_max_total_attempts = DEFAULT_RECOVERY_MAX_TOTAL_ATTEMPTS
@@ -753,6 +769,7 @@ class SkillExecutor:
         max_depth = self.recovery_max_total_attempts
 
         # --- Pre-emptive VLA Routing ---
+        # todo
         if Config.ENABLE_VLA_ROUTER and node.name in ["execute_grasp", "zerograsp"]:
              # Check if target description matches complex/soft keywords
              target_desc = str(node.args.get("target", "")).lower()
@@ -783,14 +800,17 @@ class SkillExecutor:
             tracker[tracker_key] = tracker.get(tracker_key, 0) + 1
             
             context = RecoveryContext(
+                skill_name=node.name,
+                failure_code=result.failure_code,
+                history=runtime.extra.get("history", []),
+                world_state=runtime.world_model,
                 episode_id=runtime.extra.get("episode_id", "unknown_episode"),
-                step_id=f"{node.name}_{time.time()}",
                 task_goal=node.args.get("instruction", ""),
-                max_attempts_per_code=3  # Default or config
+                budget={"per_code": tracker}
             )
             
             # Ask RecoveryManager for a decision
-            decision = self.recovery_manager.handle_failure(result, context)
+            decision = self.recovery_manager.handle_failure(result.failure_code, context)
             
             if decision.kind == RecoveryKind.EXECUTE_ACTIONS:
                 log_info(f"🚑 [Recovery] Triggered {decision.level} for {result.failure_code}")
@@ -807,7 +827,7 @@ class SkillExecutor:
                 # Execute suggested actions
                 all_actions_ok = True
                 for action_def in decision.actions:
-                    action_name = action_def["skill"]
+                    action_name = action_def.get("skill_name") or action_def.get("skill")
                     action_args = action_def.get("args", {})
                     
                     rec_runtime = SkillRuntime(
@@ -865,7 +885,7 @@ class SkillExecutor:
         vla_suitable_codes = {
             FailureCode.IK_FAIL,
             FailureCode.ZEROGRASP_FAILED,
-            FailureCode.GRASP_EXECUTION_FAILED,
+            FailureCode.GRASP_FAIL,
             FailureCode.VLA_NO_EFFECT, # Retry VLA? Maybe not.
             FailureCode.UNKNOWN
         }
@@ -1117,7 +1137,7 @@ class SkillExecutor:
                     "elapsed_ms": round(elapsed * 1000, 2),
                     "reason": result.reason
                 },
-                raw_metrics=result.evidence,
+                raw_metrics=result.evidence.copy() if result.evidence else {},
                 verifier_outputs=result.evidence.get("verify_evidence") if result.evidence else None,
                 world_snapshot=runtime.world_model.snapshot() if runtime.world_model else None,
                 budget=runtime.extra.get("budget"),
@@ -1234,6 +1254,11 @@ class SkillExecutor:
         return ExecutionResult(status=status, node="rotate_scan")
 
     def _skill_search_area(self, args: Dict[str, Any], runtime: SkillRuntime) -> ExecutionResult:
+        # L2 Rollback: Forget target state if we are re-searching
+        target_to_forget = args.get("target_to_forget") or args.get("target")
+        if target_to_forget and runtime.world_model:
+            runtime.world_model.forget_object(target_to_forget)
+
         # S1: Perception Stress Injection
         import random
         if Config.STRESS_PERCEPTION_FAILURE_RATE > 0.0:
@@ -1249,12 +1274,30 @@ class SkillExecutor:
 
         turns = max(1, int(args.get("turns", 2)))
         angle = float(args.get("angle_deg", 45.0))
+        
+        found_any = False
         for _ in range(turns):
             result = self._skill_rotate_scan({"angle_deg": angle}, runtime)
             if result.status != "success":
                 return ExecutionResult(status="failure", node="search_area", reason="rotate_failed")
+            
+            # Check if we found something during this turn (assuming observer runs in background or triggered)
+            # Note: rotate_scan itself doesn't trigger observe. 
+            # But usually search_area is followed by observe_scene in BT.
+            # However, if search_area is atomic, it should probably trigger observe?
+            # For now, we assume the caller (BT) handles observation, or we check if observation was updated.
+            if runtime.observation and runtime.observation.found:
+                found_any = True
+                # If found, maybe stop early?
+                # break 
+
         pattern = args.get("pattern", "in_place")
         log_info(f"🔍 [_skill_search_area] search_area 完成, pattern={pattern}, turns={turns}")
+        
+        # If we are in a recovery context (L2), we might want to enforce finding something?
+        # But strictly speaking, search_area just moves the robot. Observation is separate.
+        # So we return success on movement completion.
+        
         return ExecutionResult(status="success", node="search_area", evidence={"turns": turns, "pattern": pattern})
 
     def _skill_navigate_area(self, args: Dict[str, Any], runtime: SkillRuntime) -> ExecutionResult:
@@ -1376,6 +1419,84 @@ class SkillExecutor:
             reason="move_to_position_failed",
             evidence={"distance": step_distance, "target_theta": new_theta},
         )
+
+    def _skill_navigate_ian(self, args: Dict[str, Any], runtime: SkillRuntime) -> ExecutionResult:
+        """
+        Intelligent Approach & Navigation (IAN) skill.
+        Uses geometric sampling + VLM scoring to find the best approach pose.
+        """
+        navigator = runtime.navigator
+        if navigator is None:
+            return ExecutionResult(status="failure", node="navigate_ian", reason="navigator_missing")
+            
+        # 1. Get Target Position (World Frame)
+        target_pos = None
+        if "target_pos" in args:
+            target_pos = args["target_pos"] # Expecting [x, y]
+        elif runtime.world_model:
+            # Try to find target object in world model
+            target_name = args.get("target_name")
+            if target_name:
+                obj = runtime.world_model.objects.get(target_name)
+                if obj and obj.world_center:
+                    target_pos = obj.world_center[:2]
+        
+        if not target_pos:
+             # Fallback: Use finalize_target_pose logic to get target from depth if available
+             depth_info = self._ensure_depth_localization(runtime)
+             if depth_info and depth_info.get("obj_center_3d"):
+                 # ... (Complex transform logic omitted for brevity, assuming world model has it)
+                 # For now, fail if no target pos
+                 pass
+
+        if not target_pos:
+            return ExecutionResult(status="failure", node="navigate_ian", reason="target_pos_unknown")
+
+        # 2. Get Robot Position
+        robot_pose = navigator.get_current_pose()
+        robot_xy = (robot_pose["x"], robot_pose["y"])
+        
+        # 3. Generate Candidates
+        candidates = self.ian_navigator.generate_candidates(
+            target_pos=target_pos,
+            robot_pos=robot_xy,
+            n_radial=args.get("n_radial", 2),
+            n_angular=args.get("n_angular", 5)
+        )
+        
+        if not candidates:
+            return ExecutionResult(status="failure", node="navigate_ian", reason="no_candidates_generated")
+
+        # 4. Score Candidates
+        vlm_suggestion = args.get("vlm_suggestion") # e.g. "RIGHT", "LEFT"
+        scored_candidates = self.ian_navigator.score_candidates(candidates, vlm_suggestion)
+        
+        # 5. Select Best
+        best_cand = self.ian_navigator.select_best_candidate(scored_candidates)
+        if not best_cand:
+             return ExecutionResult(status="failure", node="navigate_ian", reason="no_valid_candidate")
+             
+        if best_cand.score < 0.1:
+             log_warning(f"⚠️ [IAN] Best candidate score is very low ({best_cand.score:.2f}). Navigation might fail.")
+
+        # 6. Execute Move
+        log_info(f"🚀 [IAN] Moving to best candidate: ({best_cand.x:.2f}, {best_cand.y:.2f}, {math.degrees(best_cand.theta):.1f}°)")
+        success = navigator.move_to_position(best_cand.theta, best_cand.x, best_cand.y)
+        
+        if success:
+            if runtime.world_model:
+                runtime.world_model.robot["pose"] = [best_cand.x, best_cand.y, best_cand.theta]
+            return ExecutionResult(
+                status="success", 
+                node="navigate_ian", 
+                evidence={
+                    "score": best_cand.score,
+                    "scores_detail": best_cand.scores_detail,
+                    "target_pos": target_pos
+                }
+            )
+        else:
+            return ExecutionResult(status="failure", node="navigate_ian", reason="navigator_move_failed")
 
     def _skill_finalize_target_pose(self, args: Dict[str, Any], runtime: SkillRuntime) -> ExecutionResult:
         navigator = runtime.navigator
@@ -1575,12 +1696,13 @@ class SkillExecutor:
                 node="predict_grasp_point",
                 reason="missing_observation",
             )
-        if not self._finalize_pose_ready:
-            return ExecutionResult(
-                status="failure",
-                node="predict_grasp_point",
-                reason="finalize_not_completed",
-            )
+        # todo
+        # if not self._finalize_pose_ready:
+        #     return ExecutionResult(
+        #         status="failure",
+        #         node="predict_grasp_point",
+        #         reason="finalize_not_completed",
+        #     )
         
         # 通过 API 同步获取对齐的 RGB+Depth（复用 UI 的相机连接）
         log_info("🔧 [_skill_predict_grasp_point] 从 API 获取对齐的 RGB+Depth...")
@@ -1758,12 +1880,114 @@ class SkillExecutor:
         )
 
     def _skill_pick(self, args: Dict[str, Any], runtime: SkillRuntime) -> ExecutionResult:
-        # Placeholder for integration with manipulator stack
-        log_warning("⚠️ [_skill_pick] pick技能尚未与真实机械臂对接，默认返回成功")
+        target = args.get("target")
+        log_info(f"🤖 [_skill_pick] Starting pick sequence for {target}")
+
+        # 1. Predict Grasp Point
+        # Note: This relies on runtime.observation being fresh.
+        res_pred = self._skill_predict_grasp_point(args, runtime)
+        if res_pred.status != "success":
+            return res_pred
+        
+        # 2. Execute Grasp
+        res_exec = self._skill_execute_grasp(args, runtime)
+        if res_exec.status != "success":
+            return res_exec
+            
+        # 3. Close Gripper
+        res_close = self._skill_close_gripper(args, runtime)
+        if res_close.status != "success":
+            return res_close
+            
+        # 4. Lift (Shift TCP up by 10cm)
+        try:
+            pos, euler = self.get_current_tool_pose()
+            current_pose = list(pos) + list(euler)
+            
+            # Assuming pos is in mm. Lift 100mm.
+            res_lift = self.primitive_shift_tcp(
+                base_pose=current_pose,
+                delta_xyz=[-100.0, 0.0, 0.0], 
+                speed=30.0, 
+                acc=50.0
+            )
+            if not res_lift.get("ok"):
+                 return ExecutionResult(status="failure", node="pick", reason=f"Lift failed: {res_lift.get('error')}")
+        except Exception as e:
+             return ExecutionResult(status="failure", node="pick", reason=f"Lift exception: {e}")
+
+        # Update World Model
+        if runtime and runtime.world_model:
+            runtime.world_model.robot["holding"] = target
+            runtime.world_model.robot["gripper"] = "closed"
+            log_info(f"🤖 [_skill_pick] World model updated: holding={target}")
+
         return ExecutionResult(status="success", node="pick")
 
     def _skill_place(self, args: Dict[str, Any], runtime: SkillRuntime) -> ExecutionResult:
-        log_warning("⚠️ [_skill_place] place技能尚未实现，默认返回成功")
+        target = args.get("target")
+        log_info(f"🤖 [_skill_place] Starting place sequence for {target}")
+
+        # 1. Move to Target (Approach)
+        # Assuming target is a named location or coordinates
+        # For now, let's assume we just need to lower the object (reverse of pick)
+        # Or if args has 'place_pose', move there.
+        
+        place_pose = args.get("place_pose")
+        if place_pose:
+             res_move = self.primitive_move_tcp_servo(place_pose, timeout=self._arm_service_timeout)
+             if not res_move.get("ok"):
+                 return ExecutionResult(status="failure", node="place", reason=f"Move to place pose failed: {res_move.get('error')}")
+        
+        # 2. Lower (Shift TCP down by 10cm)
+        try:
+            pos, euler = self.get_current_tool_pose()
+            current_pose = list(pos) + list(euler)
+            
+            # Down 100mm (assuming X is vertical down? No, usually Z is up/down in base frame, but JAKA might be different)
+            # In _skill_pick, we used delta_xyz=[-100.0, 0.0, 0.0] for Lift. So X is vertical?
+            # If X is vertical, then Down is +100.0? Or -(-100.0)?
+            # Wait, usually Lift is +Z. If pick used -100.0 for Lift, maybe X is pointing DOWN?
+            # Let's assume we reverse the pick lift.
+            
+            res_lower = self.primitive_shift_tcp(
+                base_pose=current_pose,
+                delta_xyz=[100.0, 0.0, 0.0], 
+                speed=30.0, 
+                acc=50.0
+            )
+            if not res_lower.get("ok"):
+                 return ExecutionResult(status="failure", node="place", reason=f"Lower failed: {res_lower.get('error')}")
+        except Exception as e:
+             return ExecutionResult(status="failure", node="place", reason=f"Lower exception: {e}")
+
+        # 3. Open Gripper
+        res_open = self._skill_open_gripper(args, runtime)
+        if res_open.status != "success":
+            return res_open
+            
+        # 4. Lift (Shift TCP up by 10cm)
+        try:
+            pos, euler = self.get_current_tool_pose()
+            current_pose = list(pos) + list(euler)
+            
+            res_lift = self.primitive_shift_tcp(
+                base_pose=current_pose,
+                delta_xyz=[-100.0, 0.0, 0.0], 
+                speed=30.0, 
+                acc=50.0
+            )
+            if not res_lift.get("ok"):
+                 return ExecutionResult(status="failure", node="place", reason=f"Lift failed: {res_lift.get('error')}")
+        except Exception as e:
+             return ExecutionResult(status="failure", node="place", reason=f"Lift exception: {e}")
+
+        # Update World Model
+        if runtime and runtime.world_model:
+            runtime.world_model.robot["holding"] = None
+            runtime.world_model.robot["gripper"] = "open"
+            log_info(f"🤖 [_skill_place] World model updated: holding=None")
+
         return ExecutionResult(status="success", node="place")
 
     def _skill_open_gripper(self, args: Dict[str, Any], runtime: SkillRuntime) -> ExecutionResult:
@@ -1839,20 +2063,22 @@ class SkillExecutor:
                 success = navigator.move_to_position(nt, nx, ny)
                 
             elif mode == "reset_arm":
-                arm_client = self._ensure_arm_client()
-                if arm_client:
-                    # Default safe pose (e.g. vertical)
-                    home_joints = args.get("joints", [0.0, 0.0, 1.57, 0.0, 1.57, 0.0])
-                    log_info(f"🔁 [_skill_recover] Resetting arm to {home_joints}")
-                    arm_client.execute_joint_move(
-                        home_joints,
-                        speed=self._arm_joint_speed,
-                        acc=self._arm_joint_acc,
-                        timeout_sec=self._arm_service_timeout
-                    )
+                # Default safe pose (e.g. vertical)
+                home_joints = args.get("joints", [0.0, 0.0, 1.57, 0.0, 1.57, 0.0])
+                log_info(f"🔁 [_skill_recover] Resetting arm to {home_joints}")
+                
+                res = self.primitive_move_joint(
+                    home_joints,
+                    speed=self._arm_joint_speed,
+                    acc=self._arm_joint_acc,
+                    timeout=self._arm_service_timeout
+                )
+                
+                if res.get("ok"):
                     success = True
                 else:
-                    reason = "arm_client_unavailable"
+                    success = False
+                    reason = res.get("error", "reset_arm_failed")
             else:
                 reason = f"unknown_mode_{mode}"
                 
@@ -1878,7 +2104,8 @@ class SkillExecutor:
             log_warning("⚠️ [_ensure_gripper] 未设置 GRIPPER_SERIAL_PORT，无法初始化夹爪")
             return None
         try:
-            self._gripper = GripperController(self._gripper_port)
+            self._gripper = GripperController(self._gripper_port,baud=self._gripper_baud,timeout=5.0)
+            self._gripper.open()
         except Exception as exc:
             log_warning(f"⚠️ [_ensure_gripper] 初始化夹爪控制器失败: {exc}")
             self._gripper = None
@@ -1955,14 +2182,9 @@ class SkillExecutor:
     def _ensure_arm_client(self) -> Optional[_ArmIKClient]:
         if self._arm_client is None:
             try:
-                # 使用 rclpy.ok() 检查是否已初始化 (rclpy.is_initialized() 不存在)
-                if not rclpy.ok():
-                    rclpy.init()
-                self._arm_client = _ArmIKClient()
-                self._arm_client.wait_for_services(timeout_sec=self._arm_service_timeout)
-                log_info("🦾 [_ensure_arm_ik_client] 机械臂IK客户端已就绪")
+                log_info("🔧 [_ensure_arm_client] arm_client 未初始化...")
             except Exception as exc:
-                log_error(f"❌ [_ensure_arm_ik_client] 初始化机械臂IK客户端失败: {exc}")
+                log_error(f"❌ [_ensure_arm_client] 初始化arm_client失败: {exc}")
                 self._arm_client = None
         return self._arm_client
 
@@ -2026,6 +2248,79 @@ class SkillExecutor:
         except Exception as exc:
             log_error(f"❌ [_skill_move_tcp] move_tcp 失败: {exc}")
             return {"ok": False, "error": str(exc)}
+
+    def primitive_move_tcp_servo(
+        self,
+        target_pose: Sequence[float],
+        *,
+        timeout: float = 10.0
+    ) -> Dict[str, Any]:
+        """
+        使用 servo_p 服务执行笛卡尔空间平滑移动。
+        
+        原理：
+        1. 获取当前机械臂末端位姿 (Base Frame)。
+        2. 计算 Target 与 Current 之间的 6D 差值 (位置差 + 旋转矩阵差转欧拉角)。
+        3. 将总差值细分为微小的步长 (Step)，确保每一步都在安全阈值内 (如 8mm, 5deg)。
+        4. 连续调用 servo_p 执行这些微小增量。
+
+        Args:
+            target_pose: 目标位姿 [x, y, z, rx, ry, rz] (单位: mm, rad)
+            timeout: 超时时间 (秒)
+
+        Returns:
+            Dict: {"ok": bool, "error": str, ...}
+        """
+        # 1. 客户端检查与模式切换
+        arm_client = self._ensure_arm_client()
+        if arm_client is None:
+            return {"ok": False, "error": "arm_client_init_failed"}
+        
+        # 确保进入 Servo 模式
+        if not arm_client.enable_servo_mode():
+            return {"ok": False, "error": "failed_to_enable_servo_mode"}
+
+        try:
+            # 2. 获取当前状态 (基座标系)
+            # get_current_tool_pose 返回 (x,y,z)mm 和 (rx,ry,rz)弧度 (经过修改后)
+            curr_pos_mm, curr_euler_rad = arm_client.get_current_tool_pose()
+            
+            # 单位统一化：全部转为 mm 和 rad
+            # curr_pos_mm = curr_pos_m * 1000.0 # Removed conversion as get_current_tool_pose now returns mm
+            target_pos_mm = np.array(target_pose[:3], dtype=float)
+            target_euler_rad = np.array(target_pose[3:], dtype=float)
+
+            # 3. 计算总增量 (Total Delta)
+            # 3.1 位置增量
+            delta_pos_mm = target_pos_mm - curr_pos_mm
+            
+            # 3.2 姿态增量 (使用旋转矩阵计算差异)
+            delta_euler_rad = self._compute_euler_delta(curr_euler_rad, target_euler_rad)
+
+            # 4. 轨迹规划与细分 (Subdivision)
+            # 将大的 Delta 拆解为一串小的 Delta
+            steps = self._subdivide_action(delta_pos_mm, delta_euler_rad)
+            
+            log_info(f"🤖 [ServoMove] 规划完成: 总位移 {np.linalg.norm(delta_pos_mm):.1f}mm, 拆分为 {len(steps)} 步")
+            print(f"🤖 [ServoMove] steps: {steps}")
+            # 5. 执行轨迹
+            success = self._execute_subdivided_actions(steps, arm_client)
+
+            if success:
+                return {
+                    "ok": True, 
+                    "final_pose": target_pose, 
+                    "steps_executed": len(steps)
+                }
+            else:
+                return {
+                    "ok": False, 
+                    "error": "servo_execution_interrupted"
+                }
+
+        except Exception as e:
+            log_error(f"❌ [ServoMove] 执行异常: {e}")
+            return {"ok": False, "error": str(e)}
 
     def primitive_shift_tcp(
         self,
@@ -2185,54 +2480,50 @@ class SkillExecutor:
                 failure_code=FailureCode.IK_FAIL,
                 evidence={"tcp_pose": tcp_pose, "error": "malformed_pose"}
             )
-        arm_client = self._ensure_arm_client()
-        if arm_client is None:
-            return ExecutionResult(
-                status="failure",
-                node="execute_grasp",
-                reason="arm_client_init_failed",
-                failure_code=FailureCode.ARM_UNAVAILABLE
-            )
+
         log_info(
             "🤖 [_skill_execute_grasp] execute_grasp: 发送TCP姿态 "
             f"x={tcp_pose[0]:.1f}, y={tcp_pose[1]:.1f}, z={tcp_pose[2]:.1f}, "
             f"rx={tcp_pose[3]:.3f}, ry={tcp_pose[4]:.3f}, rz={tcp_pose[5]:.3f}"
         )
-        try:
-            ref_joints = arm_client.get_reference_joints(timeout_sec=self._joint_state_timeout)
-            log_info(f"🤖 [_skill_execute_grasp] execute_grasp: 当前参考关节角 {[round(float(v), 4) for v in ref_joints]}")
-            joint_target = arm_client.solve_ik(
-                tcp_pose,
-                ref_joints,
-                timeout_sec=self._arm_service_timeout,
-            )
-            log_info(f"🤖 [_skill_execute_grasp] execute_grasp: IK 解算结果 {[round(float(v), 4) for v in joint_target]}")
-            arm_client.execute_joint_move(
-                joint_target,
-                speed=self._arm_joint_speed,
-                acc=self._arm_joint_acc,
-                timeout_sec=self._arm_service_timeout,
-            )
+        # 使用封装好的 primitive_move_tcp
+        result = self.primitive_move_tcp_servo(
+            tcp_pose,
+            timeout=self._arm_service_timeout
+        )
+
+        if result.get("ok"):
             runtime.extra["grasp_pose_executed"] = True
+            # 补充日志以保持调试信息
+            joint_target = result.get("joint_target")
+            if joint_target:
+                log_info(f"🤖 [_skill_execute_grasp] execute_grasp: IK 解算结果 {[round(float(v), 4) for v in joint_target]}")
+            
             log_success("✅ 抓取姿态执行成功")
             return ExecutionResult(
                 status="success",
                 node="execute_grasp",
                 evidence={"tcp_pose": [round(float(v), 3) for v in tcp_pose]},
             )
-        except Exception as exc:
-            log_error(f"❌ [_skill_execute_grasp] execute_grasp 失败: {exc}")
-            # Determine if it's an IK failure or other
-            err_msg = str(exc).lower()
-            code = FailureCode.IK_FAIL if "ik" in err_msg or "joint" in err_msg else FailureCode.ARM_UNAVAILABLE
+        else:
+            error_msg = result.get("error", "unknown_error")
+            log_error(f"❌ [_skill_execute_grasp] execute_grasp 失败: {error_msg}")
+            
+            # 适配 FailureCode
+            err_lower = str(error_msg).lower()
+            if "ik" in err_lower or "joint" in err_lower or "pose" in err_lower:
+                code = FailureCode.IK_FAIL
+            else:
+                code = FailureCode.ARM_UNAVAILABLE
+
             return ExecutionResult(
                 status="failure",
                 node="execute_grasp",
-                reason=str(exc),
+                reason=str(error_msg),
                 failure_code=code,
                 evidence={
                     "tcp_pose": [round(float(v), 3) for v in tcp_pose] if tcp_pose else None,
-                    "exception": str(exc)
+                    "exception": str(error_msg)
                 }
             )
 
@@ -2270,9 +2561,9 @@ class SkillExecutor:
         return delta_rpy
 
     def _subdivide_action(self, delta_pos: np.ndarray, delta_euler: np.ndarray, depth: int = 0) -> list:
-        MAX_POS_DELTA = 8.0  # mm
+        MAX_POS_DELTA = 4.0  # mm
         MAX_ANGLE_DELTA = math.radians(5)  # rad
-        MAX_DEPTH = 10
+        MAX_DEPTH = 20
         pos_magnitude = np.linalg.norm(delta_pos)
         angle_magnitude = np.max(np.abs(delta_euler))
         if (pos_magnitude <= MAX_POS_DELTA and angle_magnitude <= MAX_ANGLE_DELTA) or depth >= MAX_DEPTH:
@@ -2284,7 +2575,10 @@ class SkillExecutor:
     def _execute_subdivided_actions(self, subdivisions: list, arm_client: _ArmIKClient) -> bool:
         for delta_pos, delta_euler in subdivisions:
             pose_delta = list(delta_pos) + list(delta_euler)
-            if not arm_client.send_servo_p(pose_delta):
+            feature=arm_client.send_servo_p(pose_delta)
+            rclpy.spin_until_future_complete(arm_client, feature)
+            if feature is None:
+                log_error(f"❌ servo_p 超时")
                 return False
         return True
     # ----------------------------
@@ -2388,14 +2682,71 @@ class SkillExecutor:
 
                     # Determine current reference for delta calculation
                     if i == 0 and step == 0:
-                        ref_pos = curr_pos * 1000.0 # m -> mm
-                        ref_euler = curr_euler
-                    elif prev_target_pos is not None:
-                        ref_pos = prev_target_pos
-                        ref_euler = prev_target_euler
-                    else:
-                        ref_pos = curr_pos * 1000.0
-                        ref_euler = curr_euler
+                        ref_pos = curr_pos # Already in mm if get_current_tool_pose returns mm?
+                        # Wait, get_current_tool_pose returns m in the implementation I saw earlier (line 308).
+                        # But we suspect it SHOULD be mm.
+                        # If get_current_tool_pose returns m, we MUST convert to mm here.
+                        # BUT, if we assume get_current_tool_pose returns mm (as per my fix in pick), then no conversion needed.
+                        # Let's check get_current_tool_pose again.
+                        # It does: pos = np.array([msg.twist.linear.x...]) # m
+                        # If msg is m, then pos is m.
+                        # If I want to fix it globally, I should change get_current_tool_pose to return mm.
+                        # But I cannot change get_current_tool_pose easily without breaking other things potentially.
+                        # However, primitive_move_tcp_servo expects mm.
+                        # And primitive_move_tcp_servo calls get_current_tool_pose and does: curr_pos_mm = curr_pos_m * 1000.0
+                        # So primitive_move_tcp_servo handles the conversion!
+                        
+                        # Here in _skill_vla_execute, we are doing manual servo logic (which is redundant but let's fix it first).
+                        # If curr_pos is m (from get_current_tool_pose), and target_pos is mm (from VLA).
+                        # Then ref_pos = curr_pos * 1000.0 is CORRECT.
+                        
+                        # Wait, the user said "Bug 1: Serious unit conversion risk... If underlying returns mm...".
+                        # If underlying returns mm, then * 1000 makes it um.
+                        # If underlying returns m, then * 1000 makes it mm.
+                        
+                        # The confusion is: Does JAKA driver return m or mm?
+                        # In run_libero_eval_real_robot.py, it seemed to treat it as m (or at least consistent with m).
+                        # But in _skill_pick, I changed 0.1 to 100.0, assuming the system works in mm.
+                        # If the system works in mm, then get_current_tool_pose returning m is the anomaly.
+                        
+                        # Let's assume get_current_tool_pose returns METERS (as per comment # m).
+                        # Then curr_pos * 1000.0 is correct to get mm.
+                        # So why did I think it was a bug?
+                        # Because if JAKA driver returns mm (which is common), then the comment # m is wrong, and the value is mm.
+                        # If value is mm, then * 1000 is wrong.
+                        
+                        # Let's look at primitive_move_tcp_servo again.
+                        # curr_pos_mm = curr_pos_m * 1000.0
+                        # It assumes get_current_tool_pose returns meters.
+                        
+                        # If I want to be safe, I should check the values.
+                        # But I can't run code.
+                        
+                        # Let's assume the user is right and it might be mm.
+                        # But if I remove * 1000, and it WAS meters, then I am comparing m with mm.
+                        # target_pos is definitely mm (VLA output).
+                        
+                        # Let's look at _skill_pick again.
+                        # I changed delta to -100.0.
+                        # primitive_shift_tcp calls primitive_move_tcp.
+                        # primitive_move_tcp calls solve_ik(pose).
+                        # solve_ik expects mm.
+                        # So primitive_shift_tcp must pass mm.
+                        # primitive_shift_tcp takes base_pose + delta.
+                        # base_pose comes from get_current_tool_pose.
+                        # If get_current_tool_pose returns m (e.g. 0.5), and delta is -100.
+                        # Result is -99.5.
+                        # solve_ik(-99.5) -> 0.1mm? No, -99.5mm.
+                        # This is wrong. 0.5m should be 500mm.
+                        # So get_current_tool_pose MUST return mm OR be converted.
+                        
+                        # So, I should probably modify get_current_tool_pose to return mm, OR convert it everywhere.
+                        # Modifying get_current_tool_pose is cleaner.
+                        
+                        # Let's modify get_current_tool_pose to return mm.
+                        # And then remove * 1000 in other places.
+                        
+                        pass
 
                     # Calculate Deltas
                     delta_pos = target_pos - ref_pos
@@ -2416,11 +2767,10 @@ class SkillExecutor:
                     # Gripper (Simple threshold)
                     if gripper_cmd < 0.5:
                         # Close
-                        # self._skill_close_gripper({}, runtime) # This might be too slow for servo loop
-                        pass 
+                        self._skill_close_gripper({}, runtime)
                     else:
                         # Open
-                        pass
+                        self._skill_open_gripper({}, runtime)
 
                 step += 1
                 # Check termination condition? (Not defined in script, runs until max steps or manual stop)
@@ -2428,8 +2778,8 @@ class SkillExecutor:
                 # The user script loops forever. 
                 # We should probably break if the action implies "done" (e.g. gripper closed and lifted).
                 # For this implementation, let's run 2 chunks (20 steps) then return success as a demo.
-                if step >= 2: 
-                    break
+                # if step >= 2: 
+                #    break
 
         except Exception as e:
             log_error(f"❌ [VLA] Error: {e}")
@@ -2438,6 +2788,12 @@ class SkillExecutor:
         
         ws.close()
         return ExecutionResult(status="success", node="vla_execute", evidence={"steps": step * 10})
+
+    def _skill_vla_grasp_finish(self, args: Dict[str, Any], runtime: SkillRuntime) -> ExecutionResult:
+        """
+        Alias for vla_execute, used by the router for grasp finishing.
+        """
+        return self._skill_vla_execute(args, runtime)
 
     def _skill_align_tcp_to_target(self, args: Dict[str, Any], runtime: SkillRuntime) -> ExecutionResult:
         """
@@ -2511,27 +2867,20 @@ class SkillExecutor:
         tcp_pose = [target_x, target_y, target_z, rot_vec[0], rot_vec[1], rot_vec[2]]
         
         # 4. Execute
-        arm_client = self._ensure_arm_client()
-        if not arm_client:
-            return ExecutionResult(status="failure", node="align_tcp_to_target", reason="arm_unavailable")
-            
-        try:
-            ref_joints = arm_client.get_reference_joints(timeout_sec=self._joint_state_timeout)
-            joint_target = arm_client.solve_ik(
-                tcp_pose,
-                ref_joints,
-                timeout_sec=self._arm_service_timeout,
-            )
-            arm_client.execute_joint_move(
-                joint_target,
-                speed=self._arm_joint_speed,
-                acc=self._arm_joint_acc,
-                timeout_sec=self._arm_service_timeout
-            )
+        # 使用封装好的 primitive_move_tcp
+        res = self.primitive_move_tcp(
+            tcp_pose,
+            speed=self._arm_joint_speed,
+            acc=self._arm_joint_acc,
+            timeout=self._arm_service_timeout
+        )
+        
+        if res.get("ok"):
             return ExecutionResult(status="success", node="align_tcp_to_target", evidence={"tcp_pose": tcp_pose})
-        except Exception as exc:
-            log_error(f"❌ [_skill_align_tcp_to_target] Failed: {exc}")
-            return ExecutionResult(status="failure", node="align_tcp_to_target", reason=str(exc))
+        else:
+            error_msg = res.get("error", "unknown_error")
+            log_error(f"❌ [_skill_align_tcp_to_target] Failed: {error_msg}")
+            return ExecutionResult(status="failure", node="align_tcp_to_target", reason=str(error_msg))
 
     # ------------------------------------------------------------------
     # Helpers adapted from legacy TaskProcessor

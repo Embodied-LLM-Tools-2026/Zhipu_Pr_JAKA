@@ -9,18 +9,18 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 
 ALLOWED_SUBTASK_TYPES: Set[str] = {
-    "observe",
-    "navigate",
+    # "observe",
+    # "navigate",
     "pick",
-    "place",
-    "handover",
-    "plan_subgoal",
-    "wait",
-    "operate",
+    # "place",
+    # "handover",
+    # "plan_subgoal",
+    # "wait",
+    # "operate",
     # Macro-style subtasks used by PlanRunner/execute_plan tool
-    "fetch_place",
-    "fetch_only",
-    "place_only",
+    # "fetch_place",
+    # "fetch_only",
+    # "place_only",
 }
 
 REQUIRED_PARAMS: Dict[str, Set[str]] = {

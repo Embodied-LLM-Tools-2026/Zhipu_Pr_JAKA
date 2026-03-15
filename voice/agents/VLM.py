@@ -44,7 +44,7 @@ class RobotCommandProcessor:
 
     def __init__(self, api_key: Optional[str] = "", model: str = "qwen3-vl-plus"):
         """初始化指令处理器"""
-        self.vlm_api_key = os.getenv("Zhipu_real_demo_API_KEY")
+        self.vlm_api_key = os.getenv("Zhipu_real_demo_API_KEY") or os.getenv("ZHIPUAI_API_KEY")
         self.llm_api_key = os.getenv("ZHIPUAI_API_KEY")
         self.vlm_model = Config.VLM_NAME
         self.llm_model = "GLM-4.5-Flash"

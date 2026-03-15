@@ -233,12 +233,16 @@ class VLMObserver:
                 found=False, # Not checked
                 confidence=0.0,
                 bbox=None,
+                range_estimate=None,
                 source="capture_only",
                 original_image_path=image_capture.path,
                 processed_image_path=image_capture.path,
-                timestamp=time.time(),
-                target_id=target_name
+                # timestamp=time.time(), # Removed: Not in dataclass
+                # target_id=target_name  # Removed: Not in dataclass
             )
+            # Manually set extra attributes if needed, or update dataclass
+            setattr(observation, "timestamp", time.time())
+            setattr(observation, "target_id", target_name)
             # Try to get depth snapshot if available, but don't fail hard
             try:
                 observation.depth_snapshot = fetch_snapshot()
@@ -429,6 +433,7 @@ class VLMObserver:
             '  "confidence": number (0-1),',
             '  "surface_points": [[x, y], ...] // 1-2个背景平面点，一般是指承载目标物体的平面，注意，点一定要打在平面上，不要打在平面之外',
             '  "description": "string" // 简要描述物体的外观、材质（如soft, rigid, metal, plastic等）',
+            '  "suggestion": "string" // 导航建议，仅当found=true时有效。如果物体被遮挡或视角不佳，请建议 "RIGHT" (向右移), "LEFT" (向左移), "CLOSER" (靠近), 或 "GOOD" (视角良好)',
             "}",
         ]
         if analysis_request:
@@ -481,6 +486,7 @@ class VLMObserver:
         found = bool(result.get("found"))
         bbox = result.get("bbox") or []
         confidence = float(result.get("confidence", 0.0) or 0.0)
+        suggestion = result.get("suggestion") # Extract suggestion
         range_estimate = result.get("range_estimate", None)
         if isinstance(range_estimate, (str, int, float)):
             try:
@@ -517,6 +523,12 @@ class VLMObserver:
             description = description.strip()
         else:
             description = None
+            
+        suggestion = result.get("suggestion")
+        if isinstance(suggestion, str):
+            suggestion = suggestion.strip()
+        else:
+            suggestion = None
 
         observation = ObservationResult(
             found=found,
@@ -529,6 +541,7 @@ class VLMObserver:
             original_image_path=original_path,
             analysis=analysis_text,
             description=description,
+            suggestion=suggestion,
         )
         observation.source = "vlm"
         boxes_for_ui = [final_bbox] if final_bbox else []

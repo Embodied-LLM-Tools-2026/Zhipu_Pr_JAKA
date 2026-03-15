@@ -34,8 +34,8 @@ class BehaviorPlanner:
     """Planner that queries an LLM for a structured behaviour tree plan."""
 
     def __init__(self, llm_api_key: Optional[str] = None, llm_model: str = "deepseek-chat") -> None:
-        self.llm_api_key = "sk-860c486b30454e0abb404b7aa3deb3dc"
-        self.llm_model = llm_model
+        self.llm_api_key = llm_api_key or os.getenv("DEEPSEEK_API_KEY") or os.getenv("LLM_API_KEY")
+        self.llm_model = os.getenv("DEEPSEEK_MODEL", llm_model)
         self.llm_api_base = os.getenv("DEEPSEEK_API_BASE", "https://api.deepseek.com")
         self.max_retries = int(os.getenv("LLM_PLAN_MAX_RETRIES", "5"))
 
@@ -130,13 +130,14 @@ class BehaviorPlanner:
                 "root": "Must be a JSON object with 'goal', 'plan_id', 'subtasks' (list).",
                 "subtask_fields": ["id (unique string)", "type (enum)", "params (dict)", "depends_on (list of ids)", "done_if (predicate string)"],
                 "allowed_types": [
-                    "fetch_place (params: object, from, to)",
-                    "fetch_only (params: object, from)",
-                    "place_only (params: object, to)",
-                    "navigate (params: target)",
-                    "observe (params: target)",
-                    "wait (params: duration_s)",
-                    "operate (params: action)"
+                    "pick (params: target)",
+                    # "fetch_place (params: object, from, to)",
+                    # "fetch_only (params: object, from)",
+                    # "place_only (params: object, to)",
+                    # "navigate (params: target)",
+                    # "observe (params: target)",
+                    # "wait (params: duration_s)",
+                    # "operate (params: action)"
                 ],
                 "predicates": ["at(location)", "holding(object)", "on_table(object)", "area_clear(table)"]
             },
@@ -207,6 +208,7 @@ class BehaviorPlanner:
                 "rotate_scan",
                 "search_area",
                 "navigate_area",
+                "navigate_ian",
                 "approach_far",
                 "finalize_target_pose",
                 "predict_grasp_point",
@@ -222,6 +224,7 @@ class BehaviorPlanner:
                 "rotate_scan": "原地旋转或摆头扫描寻找目标",
                 "search_area": "在当前位置执行多次旋转或扫描，用于重新搜寻目标",
                 "navigate_area": "通过导航到达指定区域/marker/坐标，area字段对应world.areas中的名字",
+                "navigate_ian": "智能接近导航(IAN)，结合VLM建议和运动学评分选择最佳站位。参数: target_name, vlm_suggestion (如 'RIGHT', 'LEFT')",
                 "approach_far": "当距离目标物体大于2米时沿机器人与目标连线迈大步靠近",
                 "finalize_target_pose": "进行精确定位调整底盘姿态至抓取位",
                 "predict_grasp_point": "在精确定位后，调用ZeroGrasp等接口，预测抓取点",
@@ -237,7 +240,7 @@ class BehaviorPlanner:
                 "check节点的参数必须是cond字段",
                 "action节点的name必须来自词表",
                 "在固定场景内：通常先 observe_scene 如未看到目标则结合 rotate_scan/search_area 重试",
-                f"建议通过 approach_far 等动作逐步拉近 objects.{goal} 的 range_estimate，必要场景下自行安排 observe_scene 的时机以确保定位精准。",
+                f"建议优先使用 navigate_ian 替代 approach_far 进行接近，特别是当环境复杂或有遮挡时。",
                 "当距离足够近时再执行 finalize_target_pose → predict_grasp_point → execute_grasp。",
                 "在 finalize_target_pose 以及 predict_grasp_point 之前，应确保最近一次 observe_scene 使用参数 force_vlm=true 以刷新桌面与目标信息。",
                 "如需在局部重复执行动作直到条件满足，可使用 repeat_until 节点，其children为需要循环的子树，cond为退出条件",

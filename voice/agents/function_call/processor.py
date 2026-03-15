@@ -40,6 +40,8 @@ from ...control.executor import SkillExecutor, SkillRuntime
 from ...control.task_structures import ExecutionResult, FailureCode, ObservationPhase, PlanNode, ExecutionTurn, PlanContextEntry, InspectionPacket
 from ...control.recovery_manager import RecoveryManager, RecoveryContext, RecoveryDecision
 from ...agents.plan_runner import PlanRunner
+from ...agents.planner import BehaviorPlanner, ReflectionAdvisor
+from ...perception.observer import VLMObserver
 from ...agents.task_plan.schema import validate_plan, PlanValidationError
 from ..vlm_inspector import VLMInspector, InspectionReport
 
@@ -50,206 +52,169 @@ class FunctionCallToolset:
         self.api = api
         self.processor = processor
 
-    def dispatch(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Dispatches a tool call to the appropriate API method.
-        Recovery is handled in FunctionCallTaskProcessor.invoke_skill.
-        """
-        if not hasattr(self.api, name):
-            return {"ok": False, "error": f"unknown_function:{name}"}
-        method = getattr(self.api, name)
-        try:
-            result = method(**args)
-            if isinstance(result, ExecutionResult):
-                return {
-                    "ok": result.status == "success",
-                    "status": result.status,
-                    "reason": result.reason,
-                    "evidence": result.evidence,
-                }
-            if isinstance(result, dict):
-                return result
-            return {"ok": True, "result": result}
-        except Exception as exc:
-            log_error(f"❌ Function {name} 调用失败: {exc}")
-            return {"ok": False, "error": str(exc)}
-
     # ------------------------------------------------------------------
     def specs(self) -> List[Dict[str, Any]]:
         specs = [
-            {
-                "name": "observe_scene",
-                "description": "Capture a new observation of the target object.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "target": {"type": "string", "description": "Object identifier or description."},
-                        "phase": {
-                            "type": "string",
-                            "enum": ["search", "approach"],
-                            "description": "Observation phase hint.",
-                        },
-                        "force_vlm": {"type": "boolean", "description": "Force a full VLM refresh."},
-                        "query": {
-                            "type": "string",
-                            "description": "Optional natural-language request (e.g. describe scene relations).",
-                        },
-                    },
-                    "required": ["target"],
-                },
-            },
-            {
-                "name": "rotate_scan",
-                "description": "Rotate the base in place to search the environment.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "angle_deg": {"type": "number", "description": "Rotation angle in degrees (default 30)."}
-                    },
-                },
-            },
-            {
-                "name": "search_area",
-                "description": "Perform repeated rotations/scans at the current spot.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "turns": {"type": "integer", "description": "Number of rotations."},
-                        "angle_deg": {"type": "number", "description": "Per-rotation angle in degrees."},
-                    },
-                },
-            },
-            {
-                "name": "navigate_area",
-                "description": "Navigate the base to a named area, marker, or explicit pose.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "area": {"type": "string"},
-                        "marker": {"type": "string"},
-                        "pose": {
-                            "type": "object",
-                            "properties": {
-                                "x": {"type": "number"},
-                                "y": {"type": "number"},
-                                "theta": {"type": "number"},
-                            },
-                        },
-                    },
-                },
-            },
-            {
-                "name": "get_object_state",
-                "description": "Return the latest known state of an object from the world model.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "object_id": {"type": "string", "description": "Object identifier (target name)."},
-                    },
-                    "required": ["object_id"],
-                },
-            },
-            {
-                "name": "navigate_to_pose",
-                "description": "Command the base to an explicit pose (meters + radians).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "x": {"type": "number"},
-                        "y": {"type": "number"},
-                        "theta": {"type": "number", "description": "Rotation in radians."},
-                    },
-                    "required": ["x", "y", "theta"],
-                },
-            },
-            {
-                "name": "move_tcp",
-                "description": "Perform a TCP motion (PTP via IK) using millimetre cartesian pose + axis-angle rotation.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "pose": {
-                            "type": "array",
-                            "items": {"type": "number"},
-                            "description": "[x_mm, y_mm, z_mm, rx, ry, rz]",
-                        },
-                        "speed": {"type": "number", "description": "Optional joint speed override."},
-                        "acc": {"type": "number", "description": "Optional joint acceleration override."},
-                    },
-                    "required": ["pose"],
-                },
-            },
-            {
-                "name": "set_gripper",
-                "description": "Update the gripper position/force.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "position": {"type": "number", "description": "1-100 opening percentage."},
-                        "force": {"type": "number", "description": "20-320 force value."},
-                    },
-                    "required": [],
-                },
-            },
-            {
-                "name": "execute_skill",
-                "description": "Invoke a legacy skill from the SkillExecutor (e.g. open_gripper, finalize_target_pose).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "name": {"type": "string", "description": "Skill name."},
-                        "args": {"type": "object", "description": "Arguments dict for the skill."},
-                    },
-                    "required": ["name"],
-                },
-            },
-            {
-                "name": "approach_far",
-                "description": "Approach the target object when it is further than two metres away.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"target": {"type": "string"}},
-                },
-            },
-            {
-                "name": "finalize_target_pose",
-                "description": "Use depth localization + base alignment before grasping.",
-                "parameters": {"type": "object", "properties": {}},
-            },
-            {
-                "name": "predict_grasp_point",
-                "description": "Run ZeroGrasp inference to obtain a grasp pose.",
-                "parameters": {"type": "object", "properties": {}},
-            },
-            {
-                "name": "execute_grasp",
-                "description": "Execute the previously predicted grasp TCP pose.",
-                "parameters": {"type": "object", "properties": {}},
-            },
-            {
-                "name": "vla_grasp_finish",
-                "description": "Short-horizon VLA tool to finish a grasp (1-3 seconds).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "instruction": {"type": "string", "description": "High-level intent for the VLA finisher."},
-                        "image": {"type": "string", "description": "Optional image reference/URL."},
-                        "state": {"type": "object", "description": "Optional robot state or context."},
-                    },
-                    "required": ["instruction"],
-                },
-            },
-            {
-                "name": "align_to_container",
-                "description": "Align arm to container: Observe -> SAM Mask -> Center & Max Height -> Move to Center + MaxZ + 10cm. Orientation aligns with origin-to-center vector.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "target": {"type": "string", "description": "Container name (e.g. 'plate', 'box')."},
-                    },
-                    "required": ["target"],
-                },
-            },
+            # {
+            #     "name": "observe_scene",
+            #     "description": "Capture a new observation of the target object.",
+            #     "parameters": {
+            #         "type": "object",
+            #         "properties": {
+            #             "target": {"type": "string", "description": "Object identifier or description."},
+            #             "phase": {
+            #                 "type": "string",
+            #                 "enum": ["search", "approach"],
+            #                 "description": "Observation phase hint.",
+            #             },
+            #             "force_vlm": {"type": "boolean", "description": "Force a full VLM refresh."},
+            #             "query": {
+            #                 "type": "string",
+            #                 "description": "Optional natural-language request (e.g. describe scene relations).",
+            #             },
+            #         },
+            #         "required": ["target"],
+            #     },
+            # },
+            # {
+            #     "name": "rotate_scan",
+            #     "description": "Rotate the base in place to search the environment.",
+            #     "parameters": {
+            #         "type": "object",
+            #         "properties": {
+            #             "angle_deg": {"type": "number", "description": "Rotation angle in degrees (default 30)."}
+            #         },
+            #     },
+            # },
+            # {
+            #     "name": "search_area",
+            #     "description": "Perform repeated rotations/scans at the current spot.",
+            #     "parameters": {
+            #         "type": "object",
+            #         "properties": {
+            #             "turns": {"type": "integer", "description": "Number of rotations."},
+            #             "angle_deg": {"type": "number", "description": "Per-rotation angle in degrees."},
+            #         },
+            #     },
+            # },
+            # {
+            #     "name": "navigate_area",
+            #     "description": "Navigate the base to a named area, marker, or explicit pose.",
+            #     "parameters": {
+            #         "type": "object",
+            #         "properties": {
+            #             "area": {"type": "string"},
+            #             "marker": {"type": "string"},
+            #             "pose": {
+            #                 "type": "object",
+            #                 "properties": {
+            #                     "x": {"type": "number"},
+            #                     "y": {"type": "number"},
+            #                     "theta": {"type": "number"},
+            #                 },
+            #             },
+            #         },
+            #     },
+            # },
+            # {
+            #     "name": "get_object_state",
+            #     "description": "Return the latest known state of an object from the world model.",
+            #     "parameters": {
+            #         "type": "object",
+            #         "properties": {
+            #             "object_id": {"type": "string", "description": "Object identifier (target name)."},
+            #         },
+            #         "required": ["object_id"],
+            #     },
+            # },
+            # {
+            #     "name": "navigate_to_pose",
+            #     "description": "Command the base to an explicit pose (meters + radians).",
+            #     "parameters": {
+            #         "type": "object",
+            #         "properties": {
+            #             "x": {"type": "number"},
+            #             "y": {"type": "number"},
+            #             "theta": {"type": "number", "description": "Rotation in radians."},
+            #         },
+            #         "required": ["x", "y", "theta"],
+            #     },
+            # },
+            # {
+            #     "name": "move_tcp",
+            #     "description": "Perform a TCP motion (PTP via IK) using millimetre cartesian pose + axis-angle rotation.",
+            #     "parameters": {
+            #         "type": "object",
+            #         "properties": {
+            #             "pose": {
+            #                 "type": "array",
+            #                 "items": {"type": "number"},
+            #                 "description": "[x_mm, y_mm, z_mm, rx, ry, rz]",
+            #             },
+            #             "speed": {"type": "number", "description": "Optional joint speed override."},
+            #             "acc": {"type": "number", "description": "Optional joint acceleration override."},
+            #         },
+            #         "required": ["pose"],
+            #     },
+            # },
+            # {
+            #     "name": "set_gripper",
+            #     "description": "Update the gripper position/force.",
+            #     "parameters": {
+            #         "type": "object",
+            #         "properties": {
+            #             "position": {"type": "number", "description": "1-100 opening percentage."},
+            #             "force": {"type": "number", "description": "20-320 force value."},
+            #         },
+            #         "required": [],
+            #     },
+            # },
+            # {
+            #     "name": "execute_skill",
+            #     "description": "Invoke a legacy skill from the SkillExecutor (e.g. open_gripper, finalize_target_pose).",
+            #     "parameters": {
+            #         "type": "object",
+            #         "properties": {
+            #             "name": {"type": "string", "description": "Skill name."},
+            #             "args": {"type": "object", "description": "Arguments dict for the skill."},
+            #         },
+            #         "required": ["name"],
+            #     },
+            # },
+            # {
+            #     "name": "approach_far",
+            #     "description": "Approach the target object when it is further than two metres away.",
+            #     "parameters": {
+            #         "type": "object",
+            #         "properties": {"target": {"type": "string"}},
+            #     },
+            # },
+            # {
+            #     "name": "finalize_target_pose",
+            #     "description": "Use depth localization + base alignment before grasping.",
+            #     "parameters": {"type": "object", "properties": {}},
+            # },
+            # {
+            #     "name": "predict_grasp_point",
+            #     "description": "Run ZeroGrasp inference to obtain a grasp pose.",
+            #     "parameters": {"type": "object", "properties": {}},
+            # },
+            # {
+            #     "name": "execute_grasp",
+            #     "description": "Execute the previously predicted grasp TCP pose.",
+            #     "parameters": {"type": "object", "properties": {}},
+            # },
+            # {
+            #     "name": "align_to_container",
+            #     "description": "Align arm to container: Observe -> SAM Mask -> Center & Max Height -> Move to Center + MaxZ + 10cm. Orientation aligns with origin-to-center vector.",
+            #     "parameters": {
+            #         "type": "object",
+            #         "properties": {
+            #             "target": {"type": "string", "description": "Container name (e.g. 'plate', 'box')."},
+            #         },
+            #         "required": ["target"],
+            #     },
+            # },
             {
                 "name": "pick",
                 "description": "High-level pick: Observe -> Predict -> Execute -> Close -> Lift. Assumes base is aligned.",
@@ -261,84 +226,84 @@ class FunctionCallToolset:
                     "required": ["target"],
                 },
             },
-            {
-                "name": "place",
-                "description": "High-level place: Align to Container -> Lower 5cm -> Open -> Lift. Assumes holding object.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "target": {"type": "string", "description": "Container name (e.g. 'plate', 'box')."},
-                    },
-                    "required": ["target"],
-                },
-            },
-            {
-                "name": "open_gripper",
-                "description": "Open the gripper via the legacy skill.",
-                "parameters": {"type": "object", "properties": {}},
-            },
-            {
-                "name": "close_gripper",
-                "description": "Close the gripper via the legacy skill.",
-                "parameters": {"type": "object", "properties": {}},
-            },
-            {
-                "name": "handover_item",
-                "description": "Perform a handover to a human once an item is grasped.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"item": {"type": "string", "description": "Optional item name."}},
-                },
-            },
-            {
-                "name": "align_tcp_to_target",
-                "description": "Move the robot arm (TCP) to a point 20cm back from the target object, aligned with the robot-object line.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "target": {"type": "string", "description": "Target object name."},
-                        "offset_mm": {"type": "number", "description": "Offset distance in mm (default 200)."},
-                    },
-                    "required": ["target"],
-                },
-            },
-            {
-                "name": "vla_execute",
-                "description": "Execute a VLA (Vision-Language-Action) skill with a natural language instruction.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "instruction": {"type": "string", "description": "Instruction for the VLA model (e.g. 'pick up apple', 'open door')."},
-                        "image": {"type": "string", "description": "Optional base64 image."},
-                        "state": {"type": "object", "description": "Optional robot state."},
-                    },
-                    "required": ["instruction"],
-                },
-            },
-            {
-                "name": "pick_vla",
-                "description": "Pick up an object using VLA for the final grasp (Align -> VLA Pick).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "target": {"type": "string", "description": "Target object name."},
-                        "instruction": {"type": "string", "description": "Optional VLA instruction."},
-                    },
-                    "required": ["target"],
-                },
-            },
-            {
-                "name": "place_vla",
-                "description": "Place an object into a container using VLA (Align -> VLA Place).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "target": {"type": "string", "description": "Container name."},
-                        "instruction": {"type": "string", "description": "Optional VLA instruction."},
-                    },
-                    "required": ["target"],
-                },
-            },
+            # {
+            #     "name": "place",
+            #     "description": "High-level place: Align to Container -> Lower 5cm -> Open -> Lift. Assumes holding object.",
+            #     "parameters": {
+            #         "type": "object",
+            #         "properties": {
+            #             "target": {"type": "string", "description": "Container name (e.g. 'plate', 'box')."},
+            #         },
+            #         "required": ["target"],
+            #     },
+            # },
+            # {
+            #     "name": "open_gripper",
+            #     "description": "Open the gripper via the legacy skill.",
+            #     "parameters": {"type": "object", "properties": {}},
+            # },
+            # {
+            #     "name": "close_gripper",
+            #     "description": "Close the gripper via the legacy skill.",
+            #     "parameters": {"type": "object", "properties": {}},
+            # },
+            # {
+            #     "name": "handover_item",
+            #     "description": "Perform a handover to a human once an item is grasped.",
+            #     "parameters": {
+            #         "type": "object",
+            #         "properties": {"item": {"type": "string", "description": "Optional item name."}},
+            #     },
+            # },
+            # {
+            #     "name": "align_tcp_to_target",
+            #     "description": "Move the robot arm (TCP) to a point 20cm back from the target object, aligned with the robot-object line.",
+            #     "parameters": {
+            #         "type": "object",
+            #         "properties": {
+            #             "target": {"type": "string", "description": "Target object name."},
+            #             "offset_mm": {"type": "number", "description": "Offset distance in mm (default 200)."},
+            #         },
+            #         "required": ["target"],
+            #     },
+            # },
+            # {
+            #     "name": "vla_execute",
+            #     "description": "Execute a VLA (Vision-Language-Action) skill with a natural language instruction.",
+            #     "parameters": {
+            #         "type": "object",
+            #         "properties": {
+            #             "instruction": {"type": "string", "description": "Instruction for the VLA model (e.g. 'pick up apple', 'open door')."},
+            #             "image": {"type": "string", "description": "Optional base64 image."},
+            #             "state": {"type": "object", "description": "Optional robot state."},
+            #         },
+            #         "required": ["instruction"],
+            #     },
+            # },
+            # {
+            #     "name": "pick_vla",
+            #     "description": "Pick up an object using VLA for the final grasp (Align -> VLA Pick).",
+            #     "parameters": {
+            #         "type": "object",
+            #         "properties": {
+            #             "target": {"type": "string", "description": "Target object name."},
+            #             "instruction": {"type": "string", "description": "Optional VLA instruction."},
+            #         },
+            #         "required": ["target"],
+            #     },
+            # },
+            # {
+            #     "name": "place_vla",
+            #     "description": "Place an object into a container using VLA (Align -> VLA Place).",
+            #     "parameters": {
+            #         "type": "object",
+            #         "properties": {
+            #             "target": {"type": "string", "description": "Container name."},
+            #             "instruction": {"type": "string", "description": "Optional VLA instruction."},
+            #         },
+            #         "required": ["target"],
+            #     },
+            # },
         ]
         # Force disable execute_plan to ensure step-by-step VLM execution
         # if self.processor.enable_execute_plan_tool:
@@ -373,6 +338,11 @@ class FunctionCallToolset:
 
     # ------------------------------------------------------------------
     def dispatch(self, name: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        # Validate against specs to prevent hallucinated tool calls
+        allowed_tools = {s["name"] for s in self.specs()}
+        if name not in allowed_tools:
+             return {"ok": False, "error": f"function_not_allowed:{name}. Available tools: {list(allowed_tools)}"}
+
         handler = getattr(self, f"_fn_{name}", None)
         if not handler:
             return {"ok": False, "error": f"unknown_function:{name}"}
@@ -533,8 +503,11 @@ class FunctionCallToolset:
         }
         history_tail = [{"node": node.name, "status": result.status, "failure_code": failure_code.value}]
         ctx = RecoveryContext(
+            skill_name=node.name,
+            failure_code=failure_code,
+            history=self.execution_history[-5:],
+            world_state=self.world,
             episode_id=self._current_plan_id,
-            step_id=node.name,
             task_goal=self.world.goal,
             world_snapshot=None,
             history_tail=history_tail,
@@ -752,23 +725,33 @@ class FunctionCallToolset:
         High-level pick function: Observe -> Predict -> Execute -> Close -> Lift.
         Assumes base is already aligned.
         """
+        log_info(f"🤖 [Pick] Starting pick sequence for target: {target}")
+        
+        # Update world goal to match current target to prevent cache misses
+        self.processor.world.goal = target
+        
         # 1. Observe
-        obs_result = self._ensure_target_observation(target=target)
+        # Force VLM to ensure we actually look for the object, especially on first try
+        obs_result = self._ensure_target_observation(target=target, force_vlm=True)
         if not obs_result:
              return {"ok": False, "status": "failed", "reason": f"Failed to observe target: {target}"}
         
+        if not obs_result.get("observation", {}).get("found"):
+             return {"ok": False, "status": "failed", "reason": f"Target not found in observation: {target}"}
+        
         # 2. Predict Grasp Point
-        pred_result = self._call_skill("predict_grasp_point", {})
+        # Pass target explicitly to ensure _call_skill uses the cached observation
+        pred_result = self._call_skill("predict_grasp_point", {"target": target})
         if not pred_result.get("ok"):
             return pred_result
             
         # 3. Execute Grasp (Move to grasp pose)
-        exec_result = self._call_skill("execute_grasp", {})
+        exec_result = self._call_skill("execute_grasp", {"target": target})
         if not exec_result.get("ok"):
             return exec_result
             
         # 4. Close Gripper
-        close_result = self._call_skill("close_gripper", {})
+        close_result = self._call_skill("close_gripper", {"target": target})
         if not close_result.get("ok"):
             return close_result
             
@@ -1028,7 +1011,10 @@ class FunctionCallToolset:
         return response
 
     def _ensure_target_observation(
-        self, target: Optional[str] = None, phase: ObservationPhase = ObservationPhase.SEARCH
+        self, 
+        target: Optional[str] = None, 
+        phase: ObservationPhase = ObservationPhase.SEARCH,
+        force_vlm: bool = False
     ) -> Optional[Dict[str, Any]]:
         """Refresh VLM observation for the specified target (or current goal), if available."""
         target_to_observe = target or self.processor.world.goal
@@ -1040,17 +1026,17 @@ class FunctionCallToolset:
         latest_obs = self.processor._latest_observation
         is_same_target = latest_obs and getattr(latest_obs, "target_id", "") == target_to_observe
         
-        if not self.processor._observation_stale and is_same_target and latest_obs:
+        if not force_vlm and not self.processor._observation_stale and is_same_target and latest_obs:
             # Check if observation actually found the target (if not, we might want to retry)
             if latest_obs.found:
                 return {
-                    "observation": self._serialize_observation(latest_obs),
+                    "observation": FunctionCallToolset._serialize_observation(latest_obs),
                     "vlm_payload": None # Payload not cached, but usually not needed for skills
                 }
 
         try:
             observation, payload = self.api.perception.observe(
-                target_to_observe, phase=phase, force_vlm=False, max_steps=1
+                target_to_observe, phase=phase, force_vlm=force_vlm, max_steps=1
             )
             # Ensure target_id is set on observation so we can verify it later
             if not hasattr(observation, "target_id"):
@@ -1058,7 +1044,7 @@ class FunctionCallToolset:
                 
             self.processor.update_observation(observation, reset_extra=False)
             return {
-                "observation": self._serialize_observation(observation),
+                "observation": FunctionCallToolset._serialize_observation(observation),
                 "vlm_payload": payload,
             }
         except Exception as exc:
@@ -1098,6 +1084,7 @@ class FunctionCallTaskProcessor:
         )
         self.tools = FunctionCallToolset(self.api, self)
         self.recovery_manager = RecoveryManager()
+        self.enable_recovery = os.getenv("ENABLE_RECOVERY", "false").lower() not in {"0", "false", "no"}
         self.enable_execute_plan_tool = os.getenv("ENABLE_EXECUTE_PLAN_TOOL", "false").lower() not in {"0", "false", "no"}
         self.plan_runner: Optional[PlanRunner] = None
         if self.enable_execute_plan_tool:
@@ -1155,12 +1142,13 @@ class FunctionCallTaskProcessor:
                 "You are a robotics planner controlling a real robot. "
                 "CRITICAL RULES:\n"
                 "1. You MUST use tool_calls (function calls) to execute any action. NEVER describe actions in text.\n"
-                "2. Do NOT say 'I will call predict_grasp_point' - instead, actually call the function.\n"
+                "2. Do NOT say 'I will call pick' - instead, actually call the function.\n"
                 "3. Do NOT include function names in your text response. Use the tools directly.\n"
                 "4. Only respond with a final JSON summary AFTER the grasp is complete or truly impossible.\n"
                 "5. Never fabricate execution results - always call the actual function and wait for results.\n"
-                "If you need to predict a grasp point, call predict_grasp_point(). If you need to execute grasp, call execute_grasp()."
-                + ("\nIf the user requests long-horizon tasks or sets output_plan=true, produce a Plan JSON and call execute_plan(plan_json) instead of low-level skill calls." if self.enable_execute_plan_tool else "")
+                "6. Do NOT output markdown code blocks (like ```html or ```python) for tool calls. Just call the tool.\n"
+                "7. If you want to call a tool, do NOT wrap it in any text or markdown. Just emit the tool call.\n"
+                "The ONLY available tool is 'pick(target)'. Use it to pick up objects."
             ),
         )
         self._latest_observation: Optional[Any] = None
@@ -1261,7 +1249,7 @@ class FunctionCallTaskProcessor:
             target = self.world.goal or "unknown"
             # force_vlm=False -> RGB only, fast
             obs, _ = self.api.perception.observe(target, force_vlm=False)
-            post_exec_obs = self._serialize_observation(obs)
+            post_exec_obs = FunctionCallToolset._serialize_observation(obs)
             # Also update the main observation state since we just took a fresh one
             self.update_observation(obs, reset_extra=False)
         except Exception as e:
@@ -1308,10 +1296,14 @@ class FunctionCallTaskProcessor:
                 result.reason += f": {report.hazards[0].why}"
 
         # 4. Handle Recovery (Generate Suggestions) if failed
-        if result.status == "failure":
+        if result.status == "failure" and self.enable_recovery:
             # We pass the report we just generated to _handle_recovery
             # so it doesn't run inspection again.
             result = self._handle_recovery(result, runtime, node, inspection_report=report)
+
+        # Remove non-serializable objects from evidence before returning
+        if result.evidence and "inspection_packet" in result.evidence:
+            del result.evidence["inspection_packet"]
 
         # Runtime.extra may be mutated by skills (e.g. predict_grasp_point), reuse it for future calls.
         self._shared_runtime_extra = runtime.extra or self._shared_runtime_extra
@@ -1585,12 +1577,68 @@ class FunctionCallTaskProcessor:
         
         return ds_messages
 
+    def _try_extract_tool_call_from_text(self, content: str) -> Optional[Dict[str, Any]]:
+        """
+        尝试从文本中提取工具调用。
+        支持格式：
+        1. ```html target cup ``` (用户遇到的格式)
+        2. pick(target="cup")
+        3. ```python pick(target="cup") ```
+        """
+        import re
+        
+        # 1. 处理用户遇到的 ```html target cup ``` 这种奇怪格式
+        # 改进：支持多词 target (如 paper cup)，支持忽略大小写
+        # 必须包含 'pick' 和 'target'，以及代码块标记
+        if "pick" in content.lower() and "target" in content.lower() and "```" in content:
+            # 提取 target 后的词，支持多词，直到遇到反引号或换行
+            match = re.search(r"target\s+([^\n`]+)", content, re.IGNORECASE)
+            if match:
+                target_val = match.group(1).strip()
+                return {"name": "pick", "args": {"target": target_val}}
+
+        # 2. 处理标准函数调用格式 name(args)
+        # 匹配 pick("cup") 或 pick(target="cup")
+        # 简单正则，不处理嵌套括号
+        func_match = re.search(r"(\w+)\((.*?)\)", content)
+        if func_match:
+            fn_name = func_match.group(1)
+            args_str = func_match.group(2)
+            
+            # 检查是否是已知工具
+            known_tools = [t["name"] for t in self.tools.specs()]
+            if fn_name in known_tools:
+                args = {}
+                # 尝试解析参数
+                # 情况 A: pick("cup") -> target="cup" (如果是单参数函数)
+                if '"' in args_str or "'" in args_str:
+                    # 提取引号内容
+                    arg_val_match = re.search(r"[\"'](.*?)[\"']", args_str)
+                    if arg_val_match:
+                        val = arg_val_match.group(1)
+                        # 假设第一个参数就是 target (针对 pick)
+                        if fn_name == "pick":
+                            args = {"target": val}
+                
+                # 情况 B: pick(target="cup")
+                if "=" in args_str:
+                    # 简单的 key=value 解析
+                    kv_match = re.search(r"(\w+)\s*=\s*[\"'](.*?)[\"']", args_str)
+                    if kv_match:
+                        k, v = kv_match.group(1), kv_match.group(2)
+                        args[k] = v
+                
+                if args:
+                    return {"name": fn_name, "args": args}
+
+        return None
+
     def _initial_messages(self, goal: str) -> List[Dict[str, Any]]:
         snapshot = self.world.snapshot()
         user_payload = {
             "goal": goal,
-            "world": snapshot,
-            "instructions": self._mission_text,
+            # "world": snapshot,
+            # "instructions": self._mission_text,
         }
         
         content_parts = [
@@ -1902,37 +1950,139 @@ class FunctionCallTaskProcessor:
             # No tool call -> check if this is a valid final response or model hallucination
             content = message.get("content") or ""
             
+            # --- 防呆机制：尝试从文本中提取工具调用 ---
+            # 某些模型（如GLM-4v）可能在文本中输出类似 ```python tool_name(args) ``` 的格式
+            # 我们尝试解析这种格式并手动构造 tool_call
+            extracted_tool_call = self._try_extract_tool_call_from_text(content)
+            if extracted_tool_call:
+                log_info(f"🔧 [FunctionCall] 从文本中提取到工具调用: {extracted_tool_call['name']}")
+                # 构造伪造的 tool_calls 列表，让下面的逻辑处理
+                tool_calls = [{
+                    "id": f"call_{int(time.time())}",
+                    "type": "function",
+                    "function": {
+                        "name": extracted_tool_call["name"],
+                        "arguments": json.dumps(extracted_tool_call["args"], ensure_ascii=False)
+                    }
+                }]
+                # 递归调用自身处理逻辑（或者直接修改 message 结构让循环继续处理）
+                # 这里我们修改 message 结构并 continue 到循环头部是不行的，因为 tool_calls 处理逻辑在上面
+                # 所以我们直接在这里执行 tool_calls 的处理逻辑
+                
+                # 为了复用代码，我们把 tool_calls 赋值回去，然后 goto 到 tool_calls 处理块？
+                # Python 没有 goto。我们重构一下循环结构比较好，但为了最小改动：
+                # 我们直接在这里处理 extracted_tool_call
+                
+                fn_name = extracted_tool_call["name"]
+                args = extracted_tool_call["args"]
+                call_id = f"call_{int(time.time())}"
+                
+                start_ts = time.time()
+                if fn_name == "finalize_target_pose":
+                    self._finalize_calls += 1
+                result = self.tools.dispatch(fn_name, args)
+                if fn_name == "finalize_target_pose" and isinstance(result, dict):
+                    result = dict(result)
+                    result["finalize_attempt"] = self._finalize_calls
+                elapsed = time.time() - start_ts
+                
+                trace.append(
+                    {
+                        "round": round_id,
+                        "function": fn_name,
+                        "args": args,
+                        "result": result,
+                    }
+                )
+                status = "success" if result.get("ok") else "failure"
+                detail = result.get("reason") or result.get("error")
+                self._record_timeline_event(
+                    stage="function_call",
+                    node=fn_name or "unknown",
+                    status=status,
+                    detail=detail,
+                    elapsed=elapsed,
+                )
+                self._append_execution_turn(
+                    stage="function_call",
+                    node=fn_name or "unknown",
+                    status=status,
+                    detail=json.dumps({"args": args, "result": result}, ensure_ascii=False),
+                )
+                
+                if status == "success":
+                    log_success(f"[FunctionCall] {fn_name} 成功 (提取自文本)")
+                    self._publish_world_snapshot()
+                    self._failure_count = 0
+                else:
+                    msg = f"[FunctionCall] {fn_name} 失败: {detail}"
+                    log_warning(msg)
+                    self._emit_ui_log(msg, "warning")
+                    self._failure_count += 1
+                    if self._failure_threshold > 0 and self._failure_count >= self._failure_threshold:
+                        self._auto_recover(messages, trace, target_name)
+                        self._failure_count = 0
+                        
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": json.dumps(result, ensure_ascii=False),
+                    }
+                )
+                
+                # Inject new image after tool execution for the next round
+                img_base = self._get_current_image_base64()
+                if img_base:
+                    messages.append({
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": img_base
+                                }
+                            },
+                            {
+                                "type": "text",
+                                "text": "Current scene state after action."
+                            }
+                        ]
+                    })
+                continue
+            # -------------------------------------------------------
+
             # Detect invalid/hallucinated responses (model outputting garbage instead of function calls)
-            invalid_patterns = [
-                "<|begin_of_box|>",
-                "<|end_of_box|>",
-                "```html",
-                "```json",  # code block instead of function call
-                "observe_scene\n",  # function name in text instead of call
-                "predict_grasp_point\n",
-                "execute_grasp\n",
-                "finalize_target_pose\n",
-            ]
-            is_invalid_response = any(pat in content for pat in invalid_patterns)
+            # invalid_patterns = [
+            #     "<|begin_of_box|>",
+            #     "<|end_of_box|>",
+            #     "```html",
+            #     "```json",  # code block instead of function call
+            #     "observe_scene\n",  # function name in text instead of call
+            #     "predict_grasp_point\n",
+            #     "execute_grasp\n",
+            #     "finalize_target_pose\n",
+            # ]
+            # is_invalid_response = any(pat in content for pat in invalid_patterns)
             
-            # Also check: if we haven't done key steps yet, this shouldn't be a final response
+            # # Also check: if we haven't done key steps yet, this shouldn't be a final response
             has_grasp_result = any(
                 t.get("function") in ("execute_grasp", "close_gripper") and t.get("result", {}).get("ok")
                 for t in trace
             )
             
-            # If response looks invalid or task isn't done, prompt model to retry with function call
-            if is_invalid_response or (not has_grasp_result and "status" not in content.lower()):
-                log_warning(f"[FunctionCall] 模型返回了无效响应，要求重试: {content[:100]}...")
-                messages.append({
-                    "role": "user",
-                    "content": (
-                        "ERROR: Your response was invalid. You MUST use function calls (tool_calls) to execute actions. "
-                        "Do NOT output text descriptions of actions. "
-                        "Please call the appropriate function now. What is the next function you need to call?"
-                    )
-                })
-                continue
+            # # If response looks invalid or task isn't done, prompt model to retry with function call
+            # if is_invalid_response or (not has_grasp_result and "status" not in content.lower()):
+            #     log_warning(f"[FunctionCall] 模型返回了无效响应，要求重试: {content[:200]}...")
+            #     messages.append({
+            #         "role": "user",
+            #         "content": (
+            #             "ERROR: Your response was invalid. You MUST use function calls (tool_calls) to execute actions. "
+            #             "Do NOT output text descriptions of actions. "
+            #             "Please call the appropriate function now. What is the next function you need to call?"
+            #         )
+            #     })
+            #     continue
             
             try:
                 final_result = json.loads(content)
@@ -2020,19 +2170,25 @@ class FunctionCallTaskProcessor:
 
     def _build_tool_instruction(self) -> str:
         docs = textwrap.dedent(
+            # """
+            # Tool reference (units: meters for base poses, millimetres for TCP xyz, radians for angles):
+            # - observe_scene(target, phase, force_vlm, query): capture RGBD+VLM observation; optional query asks for textual analysis (adds "analysis" field).
+            # - rotate_scan(angle_deg) / search_area(turns, angle_deg): spin in place to look for target.
+            # - navigate_area(area/marker/pose) or navigate_to_pose(x,y,theta): move the base.
+            # - approach_far(target): coarse approach step when target is far away.
+            # - finalize_target_pose(): align the base using depth localization before grasping.
+            # - predict_grasp_point(): run ZeroGrasp; stores grasp pose inside runtime state.
+            # - execute_grasp(): execute the grasp pose computed previously.
+            # - open_gripper() / close_gripper().
+            # - handover_item(item): extend the item to a human after grasping.
+            # - get_object_state(object_id): returns the last known world model entry for that object.
+            # - pick（object）: high-level pick operation (observe + approach + finalize + predict + execute + close).
+            # - place(target_location): high-level place operation at the target location.
+            # Always re-run observe_scene whenever the situation changes or after a recover.
             """
-            Tool reference (units: meters for base poses, millimetres for TCP xyz, radians for angles):
-            - observe_scene(target, phase, force_vlm, query): capture RGBD+VLM observation; optional query asks for textual analysis (adds "analysis" field).
-            - rotate_scan(angle_deg) / search_area(turns, angle_deg): spin in place to look for target.
-            - navigate_area(area/marker/pose) or navigate_to_pose(x,y,theta): move the base.
-            - approach_far(target): coarse approach step when target is far away.
-            - finalize_target_pose(): align the base using depth localization before grasping.
-            - predict_grasp_point(): run ZeroGrasp; stores grasp pose inside runtime state.
-            - execute_grasp(): execute the grasp pose computed previously.
-            - open_gripper() / close_gripper().
-            - handover_item(item): extend the item to a human after grasping.
-            - get_object_state(object_id): returns the last known world model entry for that object.
-            Always re-run observe_scene whenever the situation changes or after a recover.
+             Tool reference (units: meters for base poses, millimetres for TCP xyz, radians for angles):
+            - pick（object）: high-level pick operation (observe + approach + finalize + predict + execute + close).
+            - place(target_location): high-level place operation at the target location.
             """
         ).strip()
         return docs

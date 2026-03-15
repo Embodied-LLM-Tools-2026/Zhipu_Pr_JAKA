@@ -71,6 +71,22 @@ class WorldModel:
     def set_goal(self, goal: str) -> None:
         with self._lock:
             self.goal = goal
+
+    def forget_object(self, object_id: str) -> None:
+        """Explicitly clear an object's state (used during L2 recovery)."""
+        with self._lock:
+            # Handle partial matches or exact matches
+            targets = [k for k in self.objects.keys() if k == object_id or object_id in k]
+            for tid in targets:
+                log_info(f"🧹 [WorldModel] Forgetting object state: {tid}")
+                obj = self.objects[tid]
+                obj.visible = False
+                obj.world_center = None
+                obj.robot_center = None
+                obj.camera_center = None
+                obj.confidence = 0.0
+                self.version += 1
+
     # todo : how to make a info-enough snapshot for LLM planner?
     def snapshot(self) -> Dict[str, Any]:
         """Return a serialisable summary for planner consumption."""

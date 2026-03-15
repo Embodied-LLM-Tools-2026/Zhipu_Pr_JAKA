@@ -15,6 +15,12 @@ from typing import Dict, List, Optional, Any
 from .task_structures import FailureCode, InspectionPacket
 
 
+class RecoveryKind:
+    EXECUTE_ACTIONS = "EXECUTE_ACTIONS"
+    ESCALATE_L3 = "ESCALATE_L3"
+    ABORT = "ABORT"
+
+
 @dataclass
 class RecoverySuggestion:
     action: str  # skill_name
@@ -58,6 +64,15 @@ class RecoveryDecision:
     reason: str
     evidence: Dict[str, Any]
 
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "level": self.level,
+            "actions": self.actions,
+            "reason": self.reason,
+            "evidence": self.evidence,
+        }
+
 
 class RecoveryManager:
     """
@@ -67,14 +82,20 @@ class RecoveryManager:
 
     def __init__(
         self,
+        world_model: Optional[Any] = None,
         *,
         max_total_attempts: int = 5,
         max_attempts_per_failure_code: int = 3,
         max_time_in_recovery_s: float = 120.0,
     ) -> None:
+        self.world_model = world_model
         self.max_total_attempts = max_total_attempts
         self.max_attempts_per_failure_code = max_attempts_per_failure_code
         self.max_time_in_recovery_s = max_time_in_recovery_s
+        
+        # Hierarchical Budgets (Paper Table I)
+        self.K_L1 = 2  # Atomic retries
+        self.K_L2 = 1  # Skill-level recovery
 
         # Deterministic policies
         self.l1_policy: Dict[FailureCode, List[Dict[str, Any]]] = {
@@ -88,27 +109,35 @@ class RecoveryManager:
                 {"skill_name": "open_gripper", "args": {}},
                 {"skill_name": "recover", "args": {"mode": "reset_arm"}},
             ],
+            FailureCode.NO_OBSERVATION: [{"skill_name": "rotate_scan", "args": {"angle_deg": 30.0}}],
+            FailureCode.NO_CANDIDATE: [{"skill_name": "recover", "args": {"mode": "backoff", "distance": 0.3}}],
         }
         self.l2_policy: Dict[FailureCode, List[Dict[str, Any]]] = {
             FailureCode.ZEROGRASP_FAILED: [{"skill_name": "rotate_scan", "args": {"angle_deg": 30.0}}],
             FailureCode.NO_OBSERVATION: [{"skill_name": "search_area", "args": {"turns": 1, "angle_deg": 45.0}}],
             FailureCode.VERIFICATION_FAILED: [{"skill_name": "recover", "args": {"mode": "backoff", "distance": 0.1}}],
             FailureCode.IK_FAIL: [{"skill_name": "rotate_scan", "args": {"angle_deg": 15.0}}],
+            FailureCode.NAV_BLOCKED: [{"skill_name": "search_area", "args": {"turns": 1}}], # Rollback to search
+            FailureCode.NO_CANDIDATE: [{"skill_name": "search_area", "args": {"turns": 1}}],
         }
 
     def _budget_state(self, ctx: RecoveryContext, failure_code: FailureCode) -> Dict[str, Any]:
         per_code = ctx.budget.get("per_code", {}) if ctx.budget else {}
         total_used = ctx.budget.get("total", 0) if ctx.budget else 0
         elapsed = ctx.budget.get("elapsed_s", 0.0) if ctx.budget else 0.0
-        fc_key = failure_code.value
-        fc_used = per_code.get(fc_key, 0)
+        
+        # Try to match the key used by executor
+        # Executor uses f"{node.name}:{result.failure_code}"
+        key_full = f"{ctx.skill_name}:{failure_code}"
+        key_simple = failure_code.value
+        
+        fc_used = per_code.get(key_full, per_code.get(key_simple, 0))
         return {"total_used": total_used, "per_code_used": fc_used, "elapsed_s": elapsed}
 
     def _over_budget(self, state: Dict[str, Any]) -> bool:
         if state["total_used"] >= self.max_total_attempts:
             return True
-        if state["per_code_used"] >= self.max_attempts_per_failure_code:
-            return True
+        # Note: per_code_used check is now handled by L1/L2 logic
         if state["elapsed_s"] >= self.max_time_in_recovery_s:
             return True
         return False
@@ -117,77 +146,57 @@ class RecoveryManager:
         fc = failure_code or FailureCode.UNKNOWN
         state = self._budget_state(context, fc)
         now_ts = time.time()
+        
+        count = state["per_code_used"]
 
         if self._over_budget(state):
-            return RecoveryDecision(
-                kind="ABORT",
-                level="L3",
-                actions=[],
-                reason="recovery_budget_exhausted",
-                evidence={
-                    "failure_code": fc.value,
-                    "budget": {
-                        "total_used": state["total_used"],
-                        "per_code_used": state["per_code_used"],
-                        "elapsed_s": state["elapsed_s"],
-                        "max_total_attempts": self.max_total_attempts,
-                        "max_attempts_per_failure_code": self.max_attempts_per_failure_code,
-                        "max_time_in_recovery_s": self.max_time_in_recovery_s,
-                    },
-                    "episode_id": context.episode_id,
-                    "step_id": context.step_id,
-                    "timestamp": now_ts,
-                },
-            )
+            return self._abort_decision(fc, context, state, "global_budget_exhausted")
 
-        # L1 reflex
-        if fc in self.l1_policy:
-            return RecoveryDecision(
-                kind="EXECUTE_ACTIONS",
-                level="L1",
-                actions=self.l1_policy[fc],
-                reason="l1_reflex",
-                evidence={
-                    "failure_code": fc.value,
-                    "policy": "l1_policy",
-                    "budget": state,
-                    "episode_id": context.episode_id,
-                    "step_id": context.step_id,
-                    "timestamp": now_ts,
-                },
-            )
+        # --- Hierarchical Recovery Logic ---
+        # 1. Try L1 (Atomic)
+        if count <= self.K_L1:
+            if fc in self.l1_policy:
+                return RecoveryDecision(
+                    kind="EXECUTE_ACTIONS",
+                    level="L1",
+                    actions=self.l1_policy[fc],
+                    reason=f"l1_reflex (attempt {count}/{self.K_L1})",
+                    evidence=self._make_evidence(fc, "l1_policy", state, context)
+                )
+            # If no L1 policy, fall through to L2
+        
+        # 2. Try L2 (Skill/Local Replan)
+        if count <= (self.K_L1 + self.K_L2):
+            if fc in self.l2_policy:
+                return RecoveryDecision(
+                    kind="EXECUTE_ACTIONS",
+                    level="L2",
+                    actions=self.l2_policy[fc],
+                    reason=f"l2_escalation (attempt {count - self.K_L1}/{self.K_L2})",
+                    evidence=self._make_evidence(fc, "l2_policy", state, context)
+                )
+        
+        # 3. Escalate to L3 (Abort/Human)
+        return self._abort_decision(fc, context, state, "l2_budget_exhausted")
 
-        # L2 local replanning
-        if fc in self.l2_policy:
-            return RecoveryDecision(
-                kind="EXECUTE_ACTIONS",
-                level="L2",
-                actions=self.l2_policy[fc],
-                reason="l2_local_replan",
-                evidence={
-                    "failure_code": fc.value,
-                    "policy": "l2_policy",
-                    "budget": state,
-                    "episode_id": context.episode_id,
-                    "step_id": context.step_id,
-                    "timestamp": now_ts,
-                },
-            )
-
-        # Fallback to L3 escalate
+    def _abort_decision(self, fc, context, state, reason):
         return RecoveryDecision(
             kind="ESCALATE_L3",
             level="L3",
             actions=[],
-            reason="no_policy_available",
-            evidence={
-                "failure_code": fc.value,
-                "budget": state,
-                "episode_id": context.episode_id,
-                "step_id": context.step_id,
-                "timestamp": now_ts,
-            },
+            reason=reason,
+            evidence=self._make_evidence(fc, "none", state, context),
         )
+
+    def _make_evidence(self, fc, policy, state, context):
+        return {
+            "failure_code": fc.value,
+            "policy": policy,
+            "budget": state,
+            "episode_id": context.episode_id,
+            "step_id": context.step_id,
+            "timestamp": time.time(),
+        }
 
     def suggest_recovery(self, ctx: RecoveryContext) -> List[RecoverySuggestion]:
         """

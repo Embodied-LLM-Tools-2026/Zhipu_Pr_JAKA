@@ -1,7 +1,6 @@
 import os
 import time
 import multiprocessing as mp
-import tempfile
 import threading
 import signal
 from typing import Optional, Dict, Any
@@ -40,24 +39,27 @@ print("VRC (流式,VAD,win) running...")
 # 先导入 utils.task_logger 以避免与 voice.utils 冲突
 from tools.logging.task_logger import log_info, log_success, log_warning, log_error
 
-from voice.utils.config import Config
-from voice.utils.deps import DependencyManager
-from voice.audio.TTS import TextToSpeechEngine
-from voice.audio.ASR import SenseVoiceRecognizer
-from voice.agents.VLM import RobotCommandProcessor, TaskProcessor as BehaviorTreeTaskProcessor
-from voice.agents.function_call import FunctionCallTaskProcessor
-from voice.audio.PinyinMatcher import PinyinMatcher
-from voice.audio.audio_utils import SimplifiedVoiceRecorder, SimplifiedAudioPlayer
+from robot.utils.config import Config
+from robot.utils.deps import DependencyManager
+from robot.audio.TTS import TextToSpeechEngine
+from robot.audio.ASR import SenseVoiceRecognizer
+from robot.agents.VLM import RobotCommandProcessor, TaskProcessor as BehaviorTreeTaskProcessor
+from robot.agents.function_call import FunctionCallTaskProcessor
+from robot.audio.PinyinMatcher import PinyinMatcher
+from robot.audio.audio_utils import SimplifiedVoiceRecorder, SimplifiedAudioPlayer
+from robot.app.command_dispatcher import CommandDispatcher
+from robot.app.startup import run_controller_entrypoint
+from robot.utils.runtime_artifacts import RuntimeArtifactManager
 from action_sequence.navigate import Navigate
 from action_sequence.gripper_controller import GripperController
 from action_sequence.taskexecutor import TaskExecutor
 
 # New Architecture Imports
-from voice.agents.planner import BehaviorPlanner
-from voice.agents.task_executive import TaskExecutive
-from voice.control.executor import SkillExecutor
-from voice.control.world_model import WorldModel
-from voice.control.recovery_manager import RecoveryManager
+from robot.agents.planner import BehaviorPlanner
+from robot.agents.task_executive import TaskExecutive
+from robot.control.executor import SkillExecutor, SkillRuntime
+from robot.control.world_model import WorldModel
+from robot.control.recovery_manager import RecoveryManager
 
 TASK_PROCESSOR_MODE = os.getenv("TASK_PROCESSOR_MODE", "behavior_tree").lower()
 TaskProcessor = FunctionCallTaskProcessor if TASK_PROCESSOR_MODE == "function_call" else BehaviorTreeTaskProcessor
@@ -88,6 +90,7 @@ class VoiceRobotController:
     ):
         """初始化语音机器人控制器"""
 
+        self.artifacts = RuntimeArtifactManager(os.getcwd())
         # 启动时清理旧临时文件
         self._cleanup_old_temp_files()
 
@@ -114,12 +117,7 @@ class VoiceRobotController:
         self._init_components(use_voice_input, device, zhipuai_api_key)
 
         # 机器人状态管理
-        self.robot_state = "sleeping"  # sleeping: 休眠状态, awake: 唤醒状态
-
-        # 音频文件管理 - 增强版
-        self.session_audio_files = set()  # 本次运行生成的音频文件
-        self.persistent_audio_files = set()  # 持久化的预制音频文件
-        self.temp_audio_files = set()  # 临时录音文件
+        self.robot_state = "awake"  # sleeping: 休眠状态, awake: 唤醒状态
 
         # 性能优化：预缓存常用音频
         if Config.PRELOAD_COMMON_AUDIO:
@@ -140,6 +138,7 @@ class VoiceRobotController:
         #     node=None  
         # )
         self.taskprocessor = TaskProcessor(navigator=self.navigator)
+        self.task_processor_mode = TASK_PROCESSOR_MODE
 
         # Initialize New Architecture Components
         self.world_model = WorldModel()
@@ -157,6 +156,7 @@ class VoiceRobotController:
 
         # 自我介绍关键词
         self.intro_keywords = Config.INTRO_KEYWORDS
+        self.command_dispatcher = CommandDispatcher(self)
 
         # 初始化饮料货架定位器
         # self.obj_locater = ObjectLocalization()
@@ -177,93 +177,28 @@ class VoiceRobotController:
 
     def _cleanup_session_audio(self):
         """清理本次运行生成的音频文件，保留预制音频"""
-        all_temp_files = self.session_audio_files | self.temp_audio_files
-
-        if not all_temp_files:
+        if not (self.artifacts.session_audio_files or self.artifacts.temp_audio_files):
             print("📁 没有需要清理的运行时音频文件")
             return
 
-        cleaned_count = 0
-        failed_count = 0
-
-        for audio_file in all_temp_files:
-            try:
-                if os.path.exists(audio_file):
-                    os.remove(audio_file)
-                    cleaned_count += 1
-                    print(f"🗑️ 已删除: {os.path.basename(audio_file)}")
-            except Exception as e:
-                failed_count += 1
-                print(f"❌ 删除失败: {os.path.basename(audio_file)} - {e}")
-
+        cleaned_count, failed_count = self.artifacts.cleanup_session_audio()
         print(
             f"📊 清理完成: 成功删除 {cleaned_count} 个文件，失败 {failed_count} 个文件"
         )
-        self.session_audio_files.clear()
-        self.temp_audio_files.clear()
 
     def _cleanup_old_temp_files(self):
         """清理旧的临时音频文件"""
-        # 清理recordings目录中的临时文件
-        recordings_dir = os.path.join(os.getcwd(), "recordings")
-        if os.path.exists(recordings_dir):
-            cleaned_count = 0
-            for filename in os.listdir(recordings_dir):
-                file_path = os.path.join(recordings_dir, filename)
-                # 清理TTS临时文件和录音临时文件
-                if (filename.startswith("tts_") and filename.endswith(".wav")) or (
-                    filename.startswith("tmp") and filename.endswith(".wav")
-                ):
-                    try:
-                        if os.path.isfile(file_path):
-                            os.remove(file_path)
-                            cleaned_count += 1
-                            print(f"🗑️ 清理旧临时文件: {filename}")
-                    except Exception as e:
-                        print(f"❌ 清理旧临时文件失败: {filename} - {e}")
-
-            if cleaned_count > 0:
-                print(f"📊 启动时清理了 {cleaned_count} 个旧临时文件")
-            else:
-                print("📁 没有发现需要清理的旧临时文件")
-
-        # 清理系统临时目录中的相关文件
-        temp_dir = tempfile.gettempdir()
-        if os.path.exists(temp_dir):
-            temp_cleaned_count = 0
-            for filename in os.listdir(temp_dir):
-                if filename.endswith(".wav") and (
-                    "tts_" in filename or "tmp" in filename
-                ):
-                    file_path = os.path.join(temp_dir, filename)
-                    try:
-                        if os.path.isfile(file_path):
-                            # 检查文件是否超过1小时
-                            file_time = os.path.getctime(file_path)
-                            current_time = time.time()
-                            if current_time - file_time > 3600:  # 1小时
-                                os.remove(file_path)
-                                temp_cleaned_count += 1
-                                print(f"🗑️ 清理系统临时文件: {filename}")
-                    except Exception as e:
-                        print(f"❌ 清理系统临时文件失败: {filename} - {e}")
-
-            if temp_cleaned_count > 0:
-                print(f"📊 启动时清理了 {temp_cleaned_count} 个系统临时文件")
+        cleaned_count, temp_cleaned_count = self.artifacts.cleanup_old_temp_audio()
+        if cleaned_count > 0:
+            print(f"📊 启动时清理了 {cleaned_count} 个旧临时文件")
+        else:
+            print("📁 没有发现需要清理的旧临时文件")
+        if temp_cleaned_count > 0:
+            print(f"📊 启动时清理了 {temp_cleaned_count} 个系统临时文件")
 
     def _get_persistent_audio_path(self, text: str, category: str = "common") -> str:
         """获取持久化音频文件路径"""
-        import hashlib
-
-        # 使用文本内容的哈希值作为文件名，确保相同文本生成相同文件名
-        text_hash = hashlib.md5(text.encode("utf-8")).hexdigest()[:8]
-        filename = f"persistent_{category}_{text_hash}.wav"
-
-        # 确保recordings目录存在
-        recordings_dir = os.path.join(os.getcwd(), "recordings")
-        os.makedirs(recordings_dir, exist_ok=True)
-
-        return os.path.join(recordings_dir, filename)
+        return self.artifacts.get_persistent_audio_path(text, category)
 
     def _check_persistent_audio(
         self, text: str, category: str = "common"
@@ -271,7 +206,7 @@ class VoiceRobotController:
         """检查是否存在持久化的音频文件"""
         audio_path = self._get_persistent_audio_path(text, category)
         if os.path.exists(audio_path) and os.path.getsize(audio_path) > 0:
-            self.persistent_audio_files.add(audio_path)
+            self.artifacts.register_persistent_audio(audio_path)
             return audio_path
         return None
 
@@ -284,7 +219,7 @@ class VoiceRobotController:
             import shutil
 
             shutil.copy2(audio_path, persistent_path)
-            self.persistent_audio_files.add(persistent_path)
+            self.artifacts.register_persistent_audio(persistent_path)
             print(f"💾 已保存持久化音频: {os.path.basename(persistent_path)}")
         except Exception as e:
             print(f"❌ 保存持久化音频失败: {e}")
@@ -322,8 +257,8 @@ class VoiceRobotController:
         self.audio_player = SimplifiedAudioPlayer()
 
         # 初始化唤醒词检测器
-        self.wake_matcher = PinyinMatcher()
-        print("✅ 唤醒词功能已启用")
+        self.wake_matcher = None # PinyinMatcher()
+        print("✅ 唤醒词功能已禁用 (文本交互模式)")
 
     def _preload_common_audio(self):
         """预加载常用音频，优先使用持久化文件"""
@@ -341,7 +276,7 @@ class VoiceRobotController:
                     audio_path = self.tts_engine.text_to_speech(phrase)
                     if audio_path:
                         self.tts_cache[phrase] = audio_path
-                        self.session_audio_files.add(audio_path)
+                        self.artifacts.register_session_audio(audio_path)
                         # 保存为持久化文件
                         self._save_persistent_audio(phrase, audio_path, "common")
             except Exception as e:
@@ -360,7 +295,7 @@ class VoiceRobotController:
         if audio_path:
             self.tts_cache[text] = audio_path
             # 将运行时生成的音频文件添加到清理列表
-            self.session_audio_files.add(audio_path)
+            self.artifacts.register_session_audio(audio_path)
         return audio_path
 
     def _play_cached_audio(self, text: str, tts_ready_callback=None):
@@ -515,7 +450,7 @@ class VoiceRobotController:
                     and os.path.getsize(audio_path) > 0
                 ):
                     # 将生成的音频文件添加到清理列表
-                    self.session_audio_files.add(audio_path)
+                    self.artifacts.register_session_audio(audio_path)
                     with lock:
                         audio_paths.append((index, audio_path))
                     print(f"✅ 音频 {index+1} 生成完成: {os.path.basename(audio_path)}")
@@ -626,211 +561,30 @@ class VoiceRobotController:
 
     def process_voice_command(self) -> bool:
         """处理单次语音指令（状态机模式）"""
-        # 时间统计
-        self._input_start_time = time.time()
-
-        # 获取语音输入
-        text = self._get_voice_input()
-        if not text:
-            return False
-
-        # 根据当前状态处理指令
-        if self.robot_state == "sleeping":
-            return self._handle_sleeping_state(text)
-        elif self.robot_state == "awake":
-            return self._handle_awake_state(text)
-        else:
-            self.robot_state = "sleeping"
-            return False
+        return self.command_dispatcher.process_voice_command()
 
     def _get_voice_input(self) -> str:
         """获取语音输入或文本输入并用ASR转换成文本"""
-        if not self.recorder:
-            # 文本输入模式
-            if self.robot_state == "sleeping":
-                prompt = "请输入唤醒词（家卡同学）或输入'stats'查看计时统计: "
-            else:
-                prompt = "请输入动作指令或退下指令，或输入'stats'查看计时统计: "
-            text = input(prompt).strip()
-
-            # 检查是否是统计命令
-            if text.lower() == "stats":
-                self._show_timing_stats()
-                return ""
-
-            self._input_end_time = time.time()
-            return text
-        else:
-            # 语音录制模式
-            try:
-                if self.robot_state == "sleeping":
-                    print("😴 机器人休眠中，请说唤醒词...")
-                    print("🎤 请说：家卡同学")
-                else:
-                    print("👂 机器人等待指令中...")
-                    print("🎤 请说动作指令：回到待机位置、上下摆动、左右摆动、摇头")
-                    print("💤 或说退下指令：退下、休息、再见等")
-                    print("📊 或说'统计'查看计时统计")
-
-                self.recorder.start_recording(use_vad=True)
-
-                # 保存音频到临时文件
-                with tempfile.NamedTemporaryFile(
-                    suffix=".wav", delete=False
-                ) as tmp_file:
-                    audio_filename = tmp_file.name
-
-                # 将临时录音文件添加到管理列表
-                self.temp_audio_files.add(audio_filename)
-
-                if not self.recorder.save_audio(audio_filename):
-                    print("录音失败")
-                    # 录音失败时也要清理临时文件
-                    self.temp_audio_files.discard(audio_filename)
-                    return ""
-
-                try:
-                    # 语音识别
-                    if self.recognizer:
-                        asr_start_time = time.time()
-                        try:
-                            text = self.recognizer.recognize(audio_filename)
-                        except Exception as asr_error:
-                            print(f"⚠️ SenseVoice语音识别失败: {asr_error}")
-                            # print("请手动输入:")
-                            # return input().strip()
-                            return ""
-
-                        asr_end_time = time.time()
-                        asr_duration = asr_end_time - asr_start_time
-
-                        self._input_end_time = asr_end_time
-
-                        if hasattr(self, "_input_start_time"):
-                            total_input_duration = asr_end_time - self._input_start_time
-                            print(f"⏱️ 语音输入耗时: {total_input_duration:.2f}秒")
-
-                        print(f"🎯 SenseVoice语音识别结果: {text}")
-                        print(f"⏱️ 语音转文字耗时: {asr_duration:.2f}秒")
-
-                        # 检查是否是统计命令
-                        if not self.use_voice_input and (
-                            "统计" in text or "计时" in text or "时间" in text
-                        ):
-                            self._show_timing_stats()
-                            return ""
-                        return text
-                    else:
-                        # print("语音识别不可用，请手动输入:")
-                        # return input().strip()
-                        print("语音识别不可用")
-                        return ""
-
-                finally:
-                    # 立即删除临时录音文件
-                    try:
-                        if os.path.exists(audio_filename):
-                            os.unlink(audio_filename)
-                            self.temp_audio_files.discard(audio_filename)
-                            print(
-                                f"🗑️ 已删除临时录音文件: {os.path.basename(audio_filename)}"
-                            )
-                    except Exception as e:
-                        print(f"⚠️ 删除临时录音文件失败: {e}")
-                        # 保留在temp_audio_files中，等待程序结束时统一清理
-            finally:
-                if self.recorder:
-                    self.recorder.cleanup()
-
-        return ""
+        return self.command_dispatcher.get_voice_input()
 
     def _handle_sleeping_state(self, text: str) -> bool:
         """处理休眠状态的输入"""
-        if not self.wake_matcher:
-            return self._process_action_command(text)
-
-        # 检测唤醒词
-        log_info(f"🎤 休眠状态: 检测唤醒词...")
-        wake_detected, remaining_text = self.wake_matcher.detect_wake_word(text)
-        if wake_detected:
-            log_success(f"🎉 唤醒词检测成功: '{text}'")
-            print("🎉 机器人被唤醒！")
-            print("🤖 你好！我已准备好接受您的指令。")
-
-            self._play_and_execute_action("你好，我是家卡同学，很高兴见到你！", "greet")
-
-            # 切换到唤醒状态
-            self.robot_state = "awake"
-            log_success(f"✅ 机器人状态切换: sleeping → awake")
-            # 唤醒时不需要执行机器人动作，直接准备接收指令
-            print("✅ 机器人已唤醒，准备接收指令")
-
-            return True
-        else:
-            log_warning(f"😴 非唤醒词，继续休眠: '{text}'")
-            print("😴 机器人还在休眠中，请说唤醒词：JAKA同学")
-            return False
+        return self.command_dispatcher.handle_sleeping_state(text)
 
     # 同时播放音频和执行动作
     def _play_and_execute_action(self, audio_text: str, action: str) -> bool:
         """同时播放音频和执行动作"""
-        result_holder = {"success": False}
-
-        def play_audio_thread():
-            self._play_cached_audio(audio_text)
-
-        def execute_action_thread():
-            # success = self.robot_controller.execute_action(action)
-            print(f"模拟执行动作 in _play_and_execute_action: {action}")
-            success = True  # 模拟成功
-            if success:
-                print(f"✅ {action}动作执行成功")
-            else:
-                print(f"❌ {action}动作执行失败")
-            result_holder["success"] = success
-
-        audio_thread = threading.Thread(target=play_audio_thread)
-        action_thread = threading.Thread(target=execute_action_thread)
-        audio_thread.start()
-        action_thread.start()
-        audio_thread.join()
-        action_thread.join()
-        return result_holder["success"]
+        return self.command_dispatcher.play_and_execute_action(audio_text, action)
 
     def _handle_awake_state(self, text: str) -> bool:
         """处理正常聊天或动作指令或退下指令"""
-        if not text.strip():
-            log_warning(f"⚠️ 唤醒状态: 未识别到有效文本")
-            print("未识别到有效文本")
-            return False
-
-        # 检测退下指令
-        log_info(f"🎤 唤醒状态: 检测退下指令...")
-        if self.wake_matcher and self.wake_matcher.detect_dismiss_command(text):
-            log_success(f"👋 退下指令检测成功: '{text}'")
-            print("🤖 好的，我去休息了。需要时请叫我！")
-
-            self._play_and_execute_action("好的，我去休息了。需要时请叫我！", "nod")
-
-            # 切换到休眠状态
-            self.robot_state = "sleeping"
-            log_success(f"✅ 机器人状态切换: awake → sleeping")
-            print("😴 机器人已进入休眠状态")
-
-            # 退下时可以选择是否执行回到待机位置（可选）
-            # success = self.robot_controller.execute_action("waiting")
-            # if not success:
-            #     print("⚠️ 回到待机位置失败，但不影响休眠状态")
-
-            return True
-        else:
-            log_info(f"💬 唤醒状态: 处理指令命令...")
-            # 处理其他指令（动作指令或聊天）
-            return self._process_action_command(text)
+        return self.command_dispatcher.handle_awake_state(text)
 
     # 主要在这里调用后面视觉和实机执行的接口
     def _process_action_command(self, text: str) -> bool:
         """处理动作指令"""
+        return self.command_dispatcher.process_action_command(text)
+
         # 性能监控 - 在函数最开头定义，确保所有代码路径都能访问
         total_start_time = time.time()
         print(f"⏱️ 开始处理指令: {text[:30]}...")
@@ -953,8 +707,8 @@ class VoiceRobotController:
                 self._play_and_execute_action("好的", action)
                 success = True
             else:
-                # 复杂动作（如拿饮料、拿物品等）或未知动作 -> 交给 Planner
-                log_info(f"🧠 复杂任务，交给 Planner 规划: {text}")
+                # 复杂动作（如拿饮料、拿物品等）或未知动作 -> 交给 Planner 或 FunctionCallProcessor
+                log_info(f"🧠 复杂任务，交给智能体规划: {text}")
                 
                 # 播放提示音
                 audio_file_path = self._play_cached_audio(
@@ -962,25 +716,43 @@ class VoiceRobotController:
                 )
                 
                 try:
-                    # 1. 生成计划
-                    # 使用用户的原始指令 text 作为 goal
-                    plan = self.planner.make_long_horizon_plan(
-                        goal=text, 
-                        world_model=self.world_model
-                    )
-                    log_success(f"✅ 计划生成成功: {plan.plan_id}")
-                    
-                    # 2. 执行计划
-                    result = self.task_executive.run_plan(plan)
-                    
-                    if result.success:
-                        log_success(f"✅ 任务执行成功")
-                        self._play_cached_audio("任务已完成")
-                        success = True
+                    if TASK_PROCESSOR_MODE == "function_call":
+                        log_info(f"🔧 使用 Function Call 模式执行任务")
+                        # FunctionCallTaskProcessor.process_long_horizon_task
+                        # 注意：process_long_horizon_task 返回 Dict[str, Any]
+                        fc_result = self.taskprocessor.process_long_horizon_task(text, self.navigator)
+                        if fc_result.get("ok"):
+                            log_success(f"✅ Function Call 任务执行成功")
+                            self._play_cached_audio("任务已完成")
+                            success = True
+                        else:
+                            log_error(f"❌ Function Call 任务执行失败: {fc_result.get('error')}")
+                            self._play_cached_audio("抱歉，任务执行过程中遇到了问题")
+                            success = False
                     else:
-                        log_error(f"❌ 任务执行失败: {result.failure_reason}")
-                        self._play_cached_audio("抱歉，任务执行过程中遇到了问题")
-                        success = False
+                        # 1. 生成计划 (Behavior Tree / Planner Mode)
+                        # 使用用户的原始指令 text 作为 goal
+                        plan = self.planner.make_long_horizon_plan(
+                            goal=text, 
+                            world_model=self.world_model
+                        )
+                        log_success(f"✅ 计划生成成功: {plan.plan_id}")
+                        
+                        # 2. 执行计划
+                        runtime = SkillRuntime(
+                            navigator=self.navigator,
+                            world_model=self.world_model
+                        )
+                        result = self.task_executive.run_plan(plan, runtime)
+                        
+                        if result.success:
+                            log_success(f"✅ 任务执行成功")
+                            self._play_cached_audio("任务已完成")
+                            success = True
+                        else:
+                            log_error(f"❌ 任务执行失败: {result.failure_reason}")
+                            self._play_cached_audio("抱歉，任务执行过程中遇到了问题")
+                            success = False
                         
                 except Exception as e:
                     log_error(f"❌ 规划或执行异常: {e}")
@@ -1137,131 +909,7 @@ class VoiceRobotController:
 
 def main():
     """主函数"""
-    # 获取API密钥
-    api_key = os.getenv("ZHIPUAI_API_KEY"),
-    if not api_key:
-        print("请设置智谱AI API密钥:")
-        print("export ZHIPUAI_API_KEY='your_api_key'")
-        api_key = input("或者在这里输入API密钥: ").strip()
-        if not api_key:
-            print("未设置API密钥，程序退出")
-            return
-
-    # 获取机器人IP
-    robot_ip_left = Config.ROBOT_IP_LEFT
-    robot_ip_right = Config.ROBOT_IP_RIGHT
-
-    # 选择输入模式
-    print("\n🎛️ 请选择输入模式:")
-    print("1. 语音输入 (使用麦克风)")
-    print("2. 文本输入 (键盘输入)")
-    print("3. 自动检测 (有音频设备时使用语音输入)")
-
-    use_voice_input = None
-    # 环境变量强制输入模式，便于无麦克风/无人值守运行
-    forced_mode = os.getenv("USE_VOICE_INPUT", "").lower()
-    if forced_mode in {"0", "false", "text"}:
-        use_voice_input = False
-        print("🔧 检测到 USE_VOICE_INPUT 环境变量，强制使用文本输入")
-    elif forced_mode in {"1", "true", "voice"}:
-        use_voice_input = True
-        print("🔧 检测到 USE_VOICE_INPUT 环境变量，强制使用语音输入")
-    elif forced_mode == "auto":
-        use_voice_input = None
-        print("🔧 检测到 USE_VOICE_INPUT=auto，使用自动检测")
-
-    while use_voice_input is None and forced_mode == "":
-        choice = input("请选择 (1/2/3，默认为1): ").strip()
-        if choice == "1" or choice == "":
-            use_voice_input = True
-            break
-        elif choice == "2":
-            use_voice_input = False
-            break
-        elif choice == "3":
-            use_voice_input = None
-            break
-        else:
-            print("⚠️ 无效选择，请输入1、2或3")
-
-    # 语音输入模式说明
-    if use_voice_input or (use_voice_input is None):
-        print("\n🎯 VAD模式说明:")
-        print("✅ 使用优化版Silero VAD（音频累积+重采样）")
-        print("📍 核心功能：持续监听 → 音频累积 → 重采样 → Silero检测 → 智能回溯")
-        print("💡 如果Silero VAD失败，会自动回退到环形缓冲区+基础VAD模式")
-
-    try:
-        print("\n🚀 正在初始化语音机器人控制器...")
-
-        # 初始化控制器
-        controller = VoiceRobotController(
-            robot_ip_left=robot_ip_left,
-            robot_ip_right=robot_ip_right,
-            zhipuai_api_key=api_key,
-            device="cpu",
-            use_voice_input=use_voice_input,
-        )
-
-        # 显示初始化结果
-        print("\n" + "=" * 60)
-        print("🤖 语音机器人控制器初始化完成！")
-
-        # controller.navigate.navigate_to_bar()
-
-        # 显示当前配置
-        if controller.recorder:
-            if (
-                hasattr(controller.recorder, "advanced_vad")
-                and controller.recorder.advanced_vad
-            ):
-                if controller.recorder.advanced_vad.vad_available:
-                    print("🎯 VAD模式: Silero VAD优化版（音频累积+重采样）")
-                    print("⚡ 智能语音检测已启用，适合嘈杂环境")
-                else:
-                    print("🎯 VAD模式: 环形缓冲区 + 基础VAD（回退模式）")
-                    print("⚡ 智能缓冲录音已启用，解决背景噪声问题")
-            else:
-                print("🎯 VAD模式: 传统基础VAD")
-
-            print(f"🎤 音频输入: {controller.recorder.audio_manager.sample_rate}Hz")
-        else:
-            print("⌨️ 输入模式: 文本输入")
-
-        print(f"🔗 机器人地址: {robot_ip_left} 和 {robot_ip_right}")
-        print("=" * 60)
-
-        # 启动说明
-        print("\n📖 使用说明:")
-        if controller.wake_matcher:
-            print("1. 机器人处于休眠状态，请先说唤醒词：'家卡同学'")
-            print("2. 唤醒后可以说动作指令或进行聊天")
-            print("3. 说退下指令让机器人重新进入休眠：'退下'、'休息'等")
-        else:
-            print("1. 直接说话或输入指令")
-            print("2. 支持动作指令和聊天对话")
-
-        if (
-            controller.recorder
-            and hasattr(controller.recorder, "advanced_vad")
-            and controller.recorder.advanced_vad
-        ):
-            if controller.recorder.advanced_vad.vad_available:
-                print("4. Silero VAD会智能识别语音，环形缓冲区确保录音完整性")
-            else:
-                print("4. 环形缓冲区+智能回溯会自动过滤背景噪声，只保存纯净语音")
-
-        print("5. 按 Ctrl+C 退出程序")
-        print()
-
-        # 运行控制循环
-        controller.run()
-
-    except Exception as e:
-        print(f"程序启动失败: {e}")
-        import traceback
-
-        traceback.print_exc()
+    run_controller_entrypoint(VoiceRobotController)
 
 
 # ================================

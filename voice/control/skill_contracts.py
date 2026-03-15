@@ -49,6 +49,12 @@ SKILL_CONTRACTS: Dict[str, Dict[str, Any]] = {
         "failure_codes": ["NAV_BLOCKED", "NAVIGATOR_UNAVAILABLE"],
         "description": "Navigates to a specific area in the map."
     },
+    "navigate_ian": {
+        "preconditions": ["Target localized", "VLM suggestion available"],
+        "invariants": ["Safety collision avoidance active"],
+        "failure_codes": ["NO_CANDIDATE", "NAV_BLOCKED"],
+        "description": "Intelligent Approach & Navigation using candidate sampling and VLM scoring."
+    },
     "open_gripper": {
         "preconditions": ["Gripper connected"],
         "invariants": [],

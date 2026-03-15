@@ -1,12 +1,9 @@
 """
-Voice package regrouped into dedicated subpackages.
+Compatibility namespace kept for legacy imports.
 
-Submodules:
-- voice.agents: planner, engineer, VLM orchestration.
-- voice.control: robot APIs, executors, world model constructs.
-- voice.perception: observers, localization helpers.
-- voice.audio: ASR/TTS/VAD/audio utilities.
-- voice.utils: configuration and dependency helpers.
+The canonical package name is now ``robot`` because this codebase covers
+far more than voice input: planning, control, perception, execution, and
+audio all live under the same system.
 """
 
 __all__ = ["agents", "control", "perception", "audio", "utils"]

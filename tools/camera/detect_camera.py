@@ -9,8 +9,14 @@ def show_camera(index, duration=100):
     print(f"Showing camera {index} for {duration} seconds. Press any key to continue.")
     start = time.time()
     while True:
-        ret, frame = cap.read()
+        try:
+            ret, frame = cap.read()
+        except cv2.error as e:
+            print(f"OpenCV error reading from camera {index}: {e}")
+            break
+
         if not ret:
+            print(f"Failed to grab frame from camera {index}")
             break
         cv2.imshow(f"Camera {index}", frame)
         if cv2.waitKey(1) != -1 or (time.time() - start) > duration:

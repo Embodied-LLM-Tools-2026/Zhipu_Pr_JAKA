@@ -11,10 +11,10 @@ import warnings
 class Config:
     """统一配置管理"""
 
-    # 环境变量配置
-    ZAI_API_KEY = os.getenv("ZAI_API_KEY")
     # VLM_NAME = "qwen3-vl-flash"
     VLM_NAME = "qwen3-vl-plus"
+    DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
+    DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
     ZERO_GRASP_CAMERA_CFG = os.getenv("ZEROGRASP_CAMERA_CFG")
     ZERO_GRASP_WS_URL = os.getenv("ZEROGRASP_WS_URL")
     # 机器人默认配置
@@ -55,7 +55,7 @@ class Config:
     SCENARIO_ID = os.getenv("SCENARIO_ID", "default")
     
     # Timeouts (seconds)
-    SKILL_TIMEOUT_S = float(os.getenv("SKILL_TIMEOUT_S", "30.0"))
+    SKILL_TIMEOUT_S = float(os.getenv("SKILL_TIMEOUT_S", "80.0"))
     EPISODE_TIMEOUT_S = float(os.getenv("EPISODE_TIMEOUT_S", "300.0"))
 
     # ================================
@@ -72,8 +72,8 @@ class Config:
     }
     _defaults = _mode_defaults.get(EXECUTION_MODE, _mode_defaults["ours_full"])
 
-    ENABLE_TRACE = os.getenv("ENABLE_TRACE", "true").lower() == "true"
-    ENABLE_FAILURE_TAXONOMY = os.getenv("ENABLE_FAILURE_TAXONOMY", "true").lower() == "true"
+    ENABLE_TRACE = os.getenv("ENABLE_TRACE", "false").lower() == "true"
+    ENABLE_FAILURE_TAXONOMY = os.getenv("ENABLE_FAILURE_TAXONOMY", "false").lower() == "true"
     
     # Allow env vars to override mode defaults
     ENABLE_VERIFIER = os.getenv("ENABLE_VERIFIER", str(_defaults["verifier"])).lower() == "true"

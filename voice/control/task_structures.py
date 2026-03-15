@@ -130,6 +130,22 @@ class InspectionPacket:
     artifacts: Optional[Dict[str, Any]] = None
     timestamp: float = field(default_factory=time.time)
 
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "episode_id": self.episode_id,
+            "step_id": self.step_id,
+            "skill_name": self.skill_name,
+            "skill_args": self.skill_args,
+            "exec_result": self.exec_result,
+            "raw_metrics": self.raw_metrics,
+            "verifier_outputs": self.verifier_outputs,
+            "world_snapshot": self.world_snapshot,
+            "post_execution_observation": self.post_execution_observation,
+            "budget": self.budget,
+            "artifacts": self.artifacts,
+            "timestamp": self.timestamp,
+        }
+
 
 def map_reason_to_failure_code(reason: Optional[str]) -> FailureCode:
     """
@@ -179,6 +195,7 @@ class ObservationResult:
     surface_mask_score: Optional[float] = None
     surface_mask_task_id: Optional[str] = None
     description: Optional[str] = None
+    suggestion: Optional[str] = None  # New: VLM navigation suggestion (RIGHT/LEFT/GOOD)
     camera_center: Optional[List[float]] = None
     robot_center: Optional[List[float]] = None
     world_center: Optional[List[float]] = None
@@ -199,6 +216,7 @@ class ObservationResult:
             "surface_mask_url": self.surface_mask_url,
             "surface_mask_score": self.surface_mask_score,
             "surface_mask_task_id": self.surface_mask_task_id,
+            "suggestion": self.suggestion,
             "camera_center": self.camera_center,
             "robot_center": self.robot_center,
             "world_center": self.world_center,
