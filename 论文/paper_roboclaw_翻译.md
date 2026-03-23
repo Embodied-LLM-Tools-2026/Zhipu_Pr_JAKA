@@ -7,6 +7,7 @@
 **作者**: Ruiying Li¹'²*, Yunlang Zhou¹'³*, Yuyao Zhu¹'³, Kylin Chen¹, Jingyuan Wang¹, Sukai Wang¹, Kongtao Hu¹, Minhui Yu¹, Bowen Jiang¹, Zhan Su¹'³, Jiayao Ma¹, Xin He¹, Yongjian Shen¹, Yang Yang¹, Guanghui Ren¹, Maoqing Yao¹, Wenhao Wang¹†, and Yao Mu³'⁴†
 
 **单位**:
+
 1. AgiBot, China (智元机器人，中国)
 2. National University of Singapore (新加坡国立大学)
 3. Shanghai Jiao Tong University, Shanghai 200240, China (上海交通大学)
@@ -42,9 +43,7 @@ Vision-Language-Action (VLA) 系统在语言驱动的机器人操作方面展现
 我们的贡献总结如下：
 
 - **机器人的生命周期智能体框架 (A lifecycle agentic framework for robotics)**：我们引入了 RoboClaw，一个统一数据收集、策略学习和长程任务执行的智能体框架，实现一致的上下文语义并显著减少人工负担。
-
 - **学习驱动的自主数据收集 (Learning-driven autonomous data collection)**：我们提出了纠缠动作对 (EAP)，一种数据引擎，将前向操作策略与逆向行为耦合形成自重置循环，实现持续的在线数据收集并保持收集数据与执行条件的对齐。
-
 - **长程任务的技能编排和状态监控 (Skill orchestration and status monitoring for long-horizon tasks)**：我们设计了一个上下文驱动的决策架构，其中 VLM 通过对结构化记忆的上下文学习执行高层推理，实现长程机器人操作的技能编排和状态监控。
 
 ---
@@ -105,13 +104,17 @@ RoboClaw 以 OpenClaw 风格将结构化记忆与模块化技能库集成，使�
 
 在时间步 t，智能体接收视觉观察 o_t 并维护一个结构化记忆状态：
 
-$$m_t = (r_t, g_t, w_t) \quad (1)$$
+$$
+m_t = (r_t, g_t, w_t) \quad (1)
+$$
 
 其中 r_t 表示 RoboClaw 的角色身份，g_t 是记录全局任务和子任务进度的任务级记忆，w_t 是存储当前激活的技能和工具调用历史的工作记忆。通过观察和记忆，智能体可以推理当前场景和任务执行状态。
 
 智能体从候选子任务集 Z 中选择下一个子任务 z_t：
 
-$$z_t = \text{RoboClaw}(m_t, o_t), \quad z_t \in \mathcal{Z} \quad (2)$$
+$$
+z_t = \text{RoboClaw}(m_t, o_t), \quad z_t \in \mathcal{Z} \quad (2)
+$$
 
 智能体评估子任务是否已成功完成，并相应地更新任务记忆 g_t。
 
@@ -121,11 +124,15 @@ RoboClaw 中的低级操作策略使用视觉-语言-动作 (VLA) 模型 π₀.�
 
 形式上，策略预测一个短期动作序列：
 
-$$A_t = \pi_{0.5}(o_t, l_t, q_t) \quad (3)$$
+$$
+A_t = \pi_{0.5}(o_t, l_t, q_t) \quad (3)
+$$
 
 其中 o_t 表示视觉观察，l_t 表示 RoboClaw 智能体生成的指令，q_t 表示机器人关节状态。预测的动作块（长度为 H）定义为：
 
-$$A_t = [a_t, \ldots, a_{t+H-1}] \quad (4)$$
+$$
+A_t = [a_t, \ldots, a_{t+H-1}] \quad (4)
+$$
 
 策略被训练为使用条件流匹配目标 (conditional flow matching objective) 建模分布 p(A_t | o_t, l_t, q_t)。它学习一个速度场 v_θ，将标准高斯噪声分布传输到真实动作分布。
 
@@ -133,7 +140,9 @@ $$A_t = [a_t, \ldots, a_{t+H-1}] \quad (4)$$
 
 我们引入纠缠动作对 (EAP) 来实现自主数据收集。对于每个前向操作策略 π^→_θ（例如"将物品放入抽屉"），我们定义一个互补的逆向恢复策略 π^←_θ（例如"从抽屉中取出物品"）。这对策略形成一个纠缠动作对：
 
-$$(\pi^→_θ, π^←_θ) \in \Pi_{EAP} \quad (5)$$
+$$
+(\pi^→_θ, π^←_θ) \in \Pi_{EAP} \quad (5)
+$$
 
 EAP 的关键属性是逆向策略能够将环境恢复到前向策略的可重用前置条件区域。这形成了一个自重置循环：
 
@@ -158,14 +167,14 @@ EAP 的关键属性是逆向策略能够将环境恢复到前向策略的可重�
 6:     执行 A_t = π^→_θ(o_t, l_t, q_t)
 7:     记录轨迹 τ^→ = {(o_t, l_t, a_t, r_t)}
 8:     D ← D ∪ τ^→
-9:     
+9:   
 10:    // 逆向恢复
 11:    获取观察 o'_t
 12:    生成恢复指令 l'_t
 13:    执行 A'_t = π^←_θ(o'_t, l'_t, q'_t)
 14:    记录轨迹 τ^← = {(o'_t, l'_t, a'_t, r'_t)}
 15:    D ← D ∪ τ^←
-16:    
+16:  
 17:    // 验证重置
 18:    if 环境未正确重置 then
 19:        请求人工干预
@@ -205,11 +214,13 @@ RoboClaw 旨在解决真实世界环境中机器人操作系统面临的四个�
 为了回答问题 1，我们比较了 RoboClaw 与传统数据收集流水线所需的人工投入。传统流水线需要人工操作员在每次演示后重置环境，而 RoboClaw 的 EAP 机制允许自主重置。
 
 **实验设置**：
+
 - 任务：将物品放入抽屉
 - 基线：人工重置流水线
 - 我们的方法：EAP 自重置
 
 **结果**（图 4）：
+
 - 人工时间投入：RoboClaw 比基线减少 53.7%
 - 人工干预次数：RoboClaw 比基线减少 8 倍
 
@@ -219,9 +230,9 @@ RoboClaw 旨在解决真实世界环境中机器人操作系统面临的四个�
 
 **表 2：四个操作任务的逆向重置策略成功率**
 
-| 任务 | 身体乳液 (Body Lotion) | 底漆 (Primer) | 口红 (Lipstick) | 纸巾 (Tissue Wipe) |
-|------|------------------------|---------------|-----------------|-------------------|
-| 成功率 | 36/50 | 38/50 | 43/50 | 39/50 |
+| 任务   | 身体乳液 (Body Lotion) | 底漆 (Primer) | 口红 (Lipstick) | 纸巾 (Tissue Wipe) |
+| ------ | ---------------------- | ------------- | --------------- | ------------------ |
+| 成功率 | 36/50                  | 38/50         | 43/50           | 39/50              |
 
 结果表明，逆向策略在所有任务上都达到了合理的成功率（72%-86%），验证了 EAP 机制的有效性。可靠的逆向策略有助于维持稳定的自重置循环，允许机器人在最小人工干预的情况下持续收集轨迹。
 
@@ -269,15 +280,15 @@ c) 自主 rollout 失败后的人工干预
 
 **表 1：π₀.₅ 微调的训练超参数**
 
-| 通用设置 | | LoRA 设置 | |
-|---------|---------|----------|---------|
-| 精度 (Precision) | bfloat16 | 秩 (Rank, r) | 16 |
-| 批量大小 (Batch size) | 16 | Alpha (α) | 16 |
-| 训练步数 (Training steps) | 10k | Dropout | 0.1 |
-| 预热步数 (Warmup steps) | 100 | 目标模块 (Target modules) | all-linear |
-| 学习率 (Learning rate) | 2.5 × 10⁻⁵ | | |
-| 推理步数 (Inference steps) | 3 | | |
-| 梯度检查点 (Gradient checkpointing) | ✓ | | |
+| 通用设置                            |               | LoRA 设置                 |            |
+| ----------------------------------- | ------------- | ------------------------- | ---------- |
+| 精度 (Precision)                    | bfloat16      | 秩 (Rank, r)              | 16         |
+| 批量大小 (Batch size)               | 16            | Alpha (α)                | 16         |
+| 训练步数 (Training steps)           | 10k           | Dropout                   | 0.1        |
+| 预热步数 (Warmup steps)             | 100           | 目标模块 (Target modules) | all-linear |
+| 学习率 (Learning rate)              | 2.5 × 10⁻⁵ |                           |            |
+| 推理步数 (Inference steps)          | 3             |                           |            |
+| 梯度检查点 (Gradient checkpointing) | ✓            |                           |            |
 
 ---
 
@@ -286,12 +297,12 @@ c) 自主 rollout 失败后的人工干预
 **表 3：前向操作策略在 rollout 迭代中的成功率**
 
 | 迭代 | 身体乳液 (Body Lotion) | 底漆 (Primer) | 口红 (Lipstick) | 纸巾 (Tissue Wipe) |
-|------|------------------------|---------------|-----------------|-------------------|
-| 1 | 21/50 | 23/50 | 2/50 | 11/50 |
-| 2 | 25/50 | 31/50 | 8/50 | 15/50 |
-| 3 | 30/50 | 35/50 | 15/50 | 20/50 |
-| 4 | 35/50 | 40/50 | 22/50 | 26/50 |
-| 5 | 38/50 | 43/50 | 28/50 | 30/50 |
+| ---- | ---------------------- | ------------- | --------------- | ------------------ |
+| 1    | 21/50                  | 23/50         | 2/50            | 11/50              |
+| 2    | 25/50                  | 31/50         | 8/50            | 15/50              |
+| 3    | 30/50                  | 35/50         | 15/50           | 20/50              |
+| 4    | 35/50                  | 40/50         | 22/50           | 26/50              |
+| 5    | 38/50                  | 43/50         | 28/50           | 30/50              |
 
 结果表明，随着迭代进行，策略成功率持续提高，验证了生命周期学习机制的有效性。
 
@@ -300,61 +311,33 @@ c) 自主 rollout 失败后的人工干预
 ## 参考文献 (References)
 
 1. Ahn, M., Brohan, A., Brown, N., Chebotar, Y., Cortes, O., David, B., Finn, C., Gopalakrishnan, K., Hausman, K., Herzog, A., et al.: Do as i can, not as i say: Grounding language in robotic affordances. arXiv preprint arXiv:2204.01691 (2022)
-
 2. Black, K., Brown, N., Driess, D., Equi, M., Foster, T., Fusai, N., Groom, L., Karamcheti, S., Lattimore, S., Li-Bell, A., et al.: π₀.₅: A vision-language-action flow model. arXiv preprint arXiv:2410.24164 (2024)
-
 3. Black, K., Nakamoto, M., Atreya, P., Walke, H., Schwinghammer, C., Kim, D., Brown, N., Karamcheti, S., Nair, S., Mitchell, M., et al.: π₀: A vision-language-action flow model. arXiv preprint arXiv:2410.24164 (2024)
-
 4. Brohan, A., Brown, N., Carbajal, J., Chebotar, Y., Chen, X., Choromanski, K., Ding, T., Driess, D., Dubey, A., Finn, C., et al.: Rt-2: Vision-language-action models transfer web knowledge to robotic control. arXiv preprint arXiv:2307.15818 (2023)
-
 5. Brohan, A., Brown, N., Carbajal, J., Chebotar, Y., Dabis, J., Finn, C., Gopalakrishnan, K., Hausman, K., Herzog, A., Hsu, J., et al.: Rt-1: Robotics transformer for real-world control at scale. arXiv preprint arXiv:2212.06817 (2023)
-
 6. Chen, Y., Hu, Y., Xu, J., Peng, Y., Zeng, A., et al.: Robotwin 2.0: Scalable robot manipulation data generation with simulation-in-the-loop feedback. arXiv preprint arXiv.2501.02502 (2025)
-
 7. Dong, Q., Li, L., Dai, D., Zheng, C., Wu, Z., Chang, X., Sun, X., Xu, J., Li, L.: A survey on in-context learning. arXiv preprint arXiv:2301.00234 (2023)
-
 8. Driess, D., Xia, F., Sajjadi, M.S., Lynch, C., Chowdhery, A., Ichter, B., Wahid, A., Tompson, J., Vuong, Q., Yu, T., et al.: Palm-e: An embodied multimodal language model. arXiv preprint arXiv.2303.03378 (2023)
-
 9. Fu, Z., Zhao, T.Z., Finn, C.: Mobile aloha: Learning bimanual mobile manipulation with low-cost whole-body teleoperation. arXiv preprint arXiv:2401.02117 (2024)
-
 10. Huang, W., Xia, F., Xiao, T., Chan, H., Liang, J., Florence, P., Zeng, A., Tompson, J., Mordatch, I., Chebotar, Y., et al.: Language models as zero-shot planners: Extracting actionable knowledge for embodied agents. In: International Conference on Machine Learning. pp. 9118–9127. PMLR (2022)
-
 11. Huang, W., Xia, F., Xiao, T., Chan, H., Liang, J., Florence, P., Zeng, A., Tompson, J., Mordatch, I., Chebotar, Y., et al.: Voxposer: Composable 3d value maps for robotic manipulation with language models
-
 12. Huang, W., Xia, F., Xiao, T., Chan, H., Liang, J., Florence, P., Zeng, A., Tompson, J., Mordatch, I., Chebotar, Y., Sermanet, P., Brown, N., Jackson, T., Luu, L., Levine, S., Hausman, K., Ichter, B.: Inner monologue: Embodied reasoning through planning with language models
-
 13. Jing, Z., Yang, S., Ao, J., Xiao, T., Jiang, Y.G., Bai, C.: Humanoidgen: Data generation for bimanual dexterous manipulation via llm reasoning (Nov 2025). https://doi.org/10.48550/arXiv.2507.00833
-
 14. Kim, M.J., Pertsch, K., Karamcheti, S., Xiao, T., Balakrishna, A., Nair, S., Rafailov, R., Foster, E., Sanketi, P., Vuong, Q., Kollar, T., Burchfiel, B., Tedrake, R., Sadigh, D., Levine, S., Liang, P., Finn, C.: Openvla: An open-source vision-language-action model
-
 15. Li, Y., Deng, Y., Zhang, J., Jang, J., Memmel, M., Yu, R., Garrett, C.R., Ramos, F., Fox, D., Li, A., Gupta, A., Goyal, A.: Hamster: Hierarchical action models for open-world robot manipulation (May 2025). https://doi.org/10.48550/arXiv.2502.05485
-
 16. Liang, J., Huang, W., Xia, F., Xu, P., Hausman, K., Ichter, B., Florence, P., Zeng, A.: Code as policies: Language model programs for embodied control (May 2023). https://doi.org/10.48550/arXiv.2209.07753
-
 17. Nasiriany, S., Maddukuri, A., Zhang, L., Parikh, A., Lo, A., Joshi, A., Mandlekar, A., Zhu, Y.: Robocasa: Large-scale simulation of everyday tasks for generalist robots (Jun 2024). https://doi.org/10.48550/arXiv.2406.02523
-
 18. Qin, Y., Yang, W., Huang, B., Wyk, K., Su, H., Wang, X., Chao, Y.W., Fox, D.: Anyteleop: A general vision-based dexterous robot arm-hand teleoperation system. In: Robotics: Science and Systems XIX. Robotics: Science and Systems Foundation (Jul 2023). https://doi.org/10.15607/RSS.2023.XIX.015
-
 19. Shah, A., Chen, W., Godbole, A., Mora, F., Seshia, S.A., Levine, S.: Learning affordances at inference-time for vision-language-action models (Oct 2025). https://doi.org/10.48550/arXiv.2510.19752
-
 20. Shi, L.X., Ichter, B., Equi, M., Ke, L., Pertsch, K., Vuong, Q., Tanner, J., Walling, A., Wang, H., Fusai, N., Li-Bell, A., Driess, D., Groom, L., Levine, S., Finn, C.: Hi robot: Open-ended instruction following with hierarchical vision-language-action models (Jul 2025). https://doi.org/10.48550/arXiv.2502.19417
-
 21. Wang, C., Fan, L., Sun, J., Zhang, R., Fei-Fei, L., Xu, D., Zhu, Y., Anandkumar, A.: Mimicplay: Long-horizon imitation learning by watching human play (Oct 2023). https://doi.org/10.48550/arXiv.2302.12422
-
 22. Wang, J., Qin, Y., Kuang, K., Korkmaz, Y., Gurumoorthy, A., Su, H., Wang, X.: Cyberdemo: Augmenting simulated human demonstration for real-world dexterous manipulation (Mar 2024). https://doi.org/10.48550/arXiv.2402.14795
-
 23. Wang, W., Song, J., Liu, C., Ma, J., Feng, S., Wang, J., Jiang, Y., Chen, K., Zhan, S., Wang, Y., et al.: Genie centurion: Accelerating scalable real-world robot training with human rewind-and-refine guidance. arXiv preprint arXiv:2505.18793 (2025)
-
 24. Wang, W., Ye, K., Zhou, X., Chen, T., Min, C., Zhu, Q., Yang, X., Shen, Y., Yang, Y., Yao, M., et al.: Fieldgen: From teleoperated pre-manipulation trajectories to field-guided data generation. arXiv preprint arXiv:2510.20774 (2025)
-
 25. Wang, Z., Chen, J., Chen, Z., Xie, P., Chen, R., Yi, L.: Genh2r: Learning generalizable human-to-robot handover via scalable simulation, demonstration, and imitation. In: 2024 IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR). pp. 16362–16372. IEEE, Seattle, WA, USA (Jun 2024). https://doi.org/10.1109/CVPR52733.2024.01548
-
 26. Wu, P., Shentu, Y., Liao, Q., Jin, D., Guo, M., Sreenath, K., Lin, X., Abbeel, P.: Robocopilot: Human-in-the-loop interactive imitation learning for robot manipulation (2025), https://arxiv.org/abs/2503.07771
-
 27. Wu, P., Shentu, Y., Yi, Z., Lin, X., Abbeel, P.: Gello: A general, low-cost, and intuitive teleoperation framework for robot manipulators (Jul 2024). https://doi.org/10.48550/arXiv.2309.13037
-
 28. Yang, Z., Chen, Y., Zhou, X., Yan, J., Song, D., Liu, Y., Li, Y., Zhang, Y., Zhou, P., Chen, H., Sun, L.: Agentic robot: A brain-inspired framework for vision-language-action models in embodied agents (Jun 2025). https://doi.org/10.48550/arXiv.2505.23450
-
 29. Zhai, S., Zhang, Q., Zhang, T., Huang, F., Zhang, H., Zhou, M., Zhang, S., Liu, L., Lin, S., Pang, J.: A vision-language-action-critic model for robotic real-world reinforcement learning. arXiv preprint arXiv:2509.15937 (2025)
 
 ---
@@ -363,32 +346,36 @@ c) 自主 rollout 失败后的人工干预
 
 ### 核心借鉴点
 
-| 借鉴点 | 重要性 | 实现难度 | 说明 |
-|--------|--------|----------|------|
-| **EAP 自重置机制** | ⭐⭐⭐⭐⭐ | ⭐⭐⭐ | 核心创新，显著减少人工干预 |
-| **统一智能体架构** | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | VLM 作为元控制器统一管理全生命周期 |
-| **结构化记忆系统** | ⭐⭐⭐⭐ | ⭐⭐ | 角色身份、任务级记忆、工作记忆三层设计 |
-| **技能编排机制** | ⭐⭐⭐⭐ | ⭐⭐⭐ | 动态选择和调度技能，运行时监督 |
-| **生命周期学习** | ⭐⭐⭐⭐ | ⭐⭐⭐⭐ | 执行轨迹反馈到训练管道 |
+| 借鉴点                   | 重要性     | 实现难度 | 说明                                   |
+| ------------------------ | ---------- | -------- | -------------------------------------- |
+| **EAP 自重置机制** | ⭐⭐⭐⭐⭐ | ⭐⭐⭐   | 核心创新，显著减少人工干预             |
+| **统一智能体架构** | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐ | VLM 作为元控制器统一管理全生命周期     |
+| **结构化记忆系统** | ⭐⭐⭐⭐   | ⭐⭐     | 角色身份、任务级记忆、工作记忆三层设计 |
+| **技能编排机制**   | ⭐⭐⭐⭐   | ⭐⭐⭐   | 动态选择和调度技能，运行时监督         |
+| **生命周期学习**   | ⭐⭐⭐⭐   | ⭐⭐⭐⭐ | 执行轨迹反馈到训练管道                 |
 
 ### 实施路线图
 
 **阶段 1：基础架构搭建**
+
 1. 实现 MCP 工具接口
 2. 设计结构化记忆系统
 3. 集成 VLM 作为元控制器
 
 **阶段 2：EAP 机制实现**
+
 1. 定义前向/逆向策略接口
 2. 实现自重置循环逻辑
 3. 开发异常检测和人工干预机制
 
 **阶段 3：技能编排系统**
+
 1. 构建技能库
 2. 实现动态技能选择
 3. 开发状态监控和恢复机制
 
 **阶段 4：生命周期学习**
+
 1. 设计轨迹记录系统
 2. 实现数据回流管道
 3. 建立持续训练机制
